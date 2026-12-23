@@ -62,6 +62,9 @@ enum baud {
     baud_460800 = 14
 };
 
+// The application supports more baud rates than the table of the boot code
+#define BAUD_TABLE_SIZE     (baud_460800 + 1)
+
 enum word_len {
     word_len7 = 0,
     word_len8 = 1,

@@ -27,6 +27,7 @@ static volatile time_t devtime_msec = 0;
 
 extern uint8_t factory_flag;
 static uint32_t factory_time;
+static volatile uint8_t flag_factory_reset = 0;
 struct repeating_timer timer;
 
 void Timer_Configuration(void) {
@@ -90,14 +91,20 @@ bool repeating_timer_callback(struct repeating_timer *t) {
             factory_flag = 0;
             factory_time = 0;
         } else if (factory_time >= FACTORY_RESET_TIME_MS) {
-            /* Factory Reset */
-            device_set_factory_default();
-            device_raw_reboot();
+            /* Factory Reset: This is the alarm IRQ, the flash write is processed by start_task */
+            factory_flag = 0;
+            factory_time = 0;
+            flag_factory_reset = 1;
         }
     }
 #endif
 
     return true;
+}
+
+// Check the factory reset request from the timer IRQ, called by the task
+uint8_t get_factory_reset_request(void) {
+    return flag_factory_reset;
 }
 
 void delay_ms(uint32_t ms) {

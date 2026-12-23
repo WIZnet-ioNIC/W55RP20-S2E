@@ -3,10 +3,14 @@
     @brief 		functions associated http processing
 */
 
+#include <ctype.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include "socket.h"
 #include "httpParser.h"
+#include "util.h"
 
 #include "WIZ5XXSR-RP_Debug.h"
 
@@ -31,7 +35,8 @@ void unescape_http_url(
     int x, y;
 
     for (x = 0, y = 0; url[y]; ++x, ++y) {
-        if ((url[x] = url[y]) == '%') {
+        // An incomplete escape sequence is not converted
+        if (((url[x] = url[y]) == '%') && isxdigit((uint8_t)url[y + 1]) && isxdigit((uint8_t)url[y + 2])) {
             url[x] = C2D(url[y + 1]) * 0x10+C2D(url[y + 2]);
             y += 2;
         }
@@ -160,231 +165,266 @@ void find_http_uri_type(
 
 
 /**
+    @brief	find the header field in the request header
+    @return	number of the fields found, value is updated with the last one
+*/
+static uint8_t find_http_header(const uint8_t * buf, uint16_t header_len, const char * field, const uint8_t ** value) {
+    uint8_t count = 0;
+    uint16_t field_len = strlen(field);
+    uint16_t i;
+
+    // buf[header_len] is "\r\n\r\n", the comparison never exceeds the header
+    for (i = 0; i + 2 + field_len <= header_len; i++) {
+        if ((buf[i] == '\r') && (buf[i + 1] == '\n') && !strncasecmp((const char *)&buf[i + 2], field, field_len)) {
+            *value = &buf[i + 2 + field_len];
+            if (count < 0xFF) {
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+/**
+    @brief	parse the Content-Length field
+    @return	0: success (has_content_len and content_len are updated), -1: invalid value
+*/
+static int parse_http_content_len(st_http_request * request, const uint8_t * buf) {
+    const uint8_t * value = NULL;
+    uint32_t len = 0;
+    uint8_t digits = 0;
+    uint8_t count;
+
+    request->has_content_len = 0;
+    request->content_len = 0;
+
+    count = find_http_header(buf, request->header_len, "Content-Length:", &value);
+    if (count == 0) {
+        return 0;
+    }
+    if (count > 1) {
+        return -1;
+    }
+
+    while ((*value == ' ') || (*value == '\t')) {
+        value++;
+    }
+    while ((*value >= '0') && (*value <= '9')) {
+        if (++digits > HTTP_CONTENT_LEN_DIGITS) {
+            return -1;
+        }
+        len = len * 10 + (*value++ - '0');
+    }
+    while ((*value == ' ') || (*value == '\t')) {
+        value++;
+    }
+    if ((digits == 0) || (*value != '\r')) {
+        return -1;
+    }
+
+    request->has_content_len = 1;
+    request->content_len = len;
+    return 0;
+}
+
+/**
+    @brief	check whether the whole request was received
+    @return	HTTP_REQ_COMPLETE / HTTP_REQ_INCOMPLETE / HTTP_REQ_INVALID
+*/
+int check_http_request(
+    const uint8_t * buf, 	/**< received data, buf[len] has to be a null terminator */
+    uint16_t len,			/**< length of the received data */
+    uint16_t buf_size		/**< size of the receive buffer, the null terminator is excluded */
+) {
+    st_http_request request;
+    const char * header_end = strstr((const char *)buf, "\r\n\r\n");
+    uint16_t body_len;
+
+    if (header_end == NULL) {
+        // A null character is not allowed in the header
+        if (strlen((const char *)buf) < len) {
+            return HTTP_REQ_INVALID;
+        }
+        return (len < buf_size) ? HTTP_REQ_INCOMPLETE : HTTP_REQ_INVALID;
+    }
+
+    if (strncasecmp((const char *)buf, "POST ", 5)) {
+        return HTTP_REQ_COMPLETE;
+    }
+
+    request.header_len = (uint16_t)(header_end - (const char *)buf);
+    if (parse_http_content_len(&request, buf) < 0) {
+        return HTTP_REQ_INVALID;
+    }
+
+    body_len = len - request.header_len - 4;
+    if (request.content_len <= body_len) {
+        return HTTP_REQ_COMPLETE;
+    }
+
+    // The body larger than the buffer is the file upload: the part header is required, the rest is received by the CGI handler
+    if (request.content_len > (uint32_t)(buf_size - request.header_len - 4)) {
+        if ((len >= buf_size) || (strstr(header_end + 4, "\r\n\r\n") != NULL)) {
+            return HTTP_REQ_COMPLETE;
+        }
+    }
+
+    return HTTP_REQ_INCOMPLETE;
+}
+
+/**
     @brief	parse http request from a peer
 */
 void parse_http_request(
     st_http_request * request, 	/**< request to be returned */
-    uint8_t * buf				/**< pointer to be parsed */
+    uint8_t * buf,				/**< pointer to be parsed, buf[recv_len] has to be a null terminator */
+    uint16_t recv_len,			/**< length of the received data */
+    uint16_t request_size		/**< size of the request structure including the space behind the URI */
 ) {
     char *buf_ptr;
-    char * nexttok;
+    uint8_t * uri;
+    uint8_t * uri_buf;
+    uint16_t uri_size = request_size - offsetof(st_http_request, URI);
+    uint16_t uri_len;
+    uint16_t body_len;
 
-    buf_ptr = strstr(buf, "\r\n\r\n");  //get header
-    if (buf_ptr) {
-        request->header_len = (uint32_t)buf_ptr - (uint32_t)buf;
-        PRT_HTTP("header_len = %d\r\n", request->header_len);
-        //    memcpy(request->URI, buf, header_len);
-        //    *(request->URI + header_len) = '\0';
-        nexttok = strtok((char*)buf, " ");
-        if (!nexttok) {
-            request->METHOD = METHOD_ERR;
-            return;
-        }
-        if (!strcmp(nexttok, "GET") || !strcmp(nexttok, "get")) {
-            request->METHOD = METHOD_GET;
-            nexttok = strtok(NULL, " ");
+    // The result of the previous request must not be reused
+    memset(request, 0x00, sizeof(st_http_request));
+    request->METHOD = METHOD_ERR;
+    request->recv_len = recv_len;
 
-        } else if (!strcmp(nexttok, "HEAD") || !strcmp(nexttok, "head")) {
-            request->METHOD = METHOD_HEAD;
-            nexttok = strtok(NULL, " ");
-
-        } else if (!strcmp(nexttok, "POST") || !strcmp(nexttok, "post")) {
-            nexttok = strtok(NULL, "\0");
-            request->METHOD = METHOD_POST;
-        } else {
-            request->METHOD = METHOD_ERR;
-        }
-
-        if (!nexttok) {
-            request->METHOD = METHOD_ERR;
-            return;
-        }
-        strncpy((char *)request->URI, nexttok, MAX_URI_SIZE - 1);
-        request->URI[MAX_URI_SIZE - 1] = '\0';
-    } else {
+    buf_ptr = strstr((char *)buf, "\r\n\r\n");  //get header
+    if (buf_ptr == NULL) {
         return;
     }
-#if 0
-    char * nexttok;
-    nexttok = strtok((char*)buf, " ");
-    if (!nexttok) {
-        request->METHOD = METHOD_ERR;
+    request->header_len = (uint16_t)((uint8_t *)buf_ptr - buf);
+    PRT_HTTP("header_len = %d\r\n", request->header_len);
+
+    if (parse_http_content_len(request, buf) < 0) {
         return;
     }
-    if (!strcmp(nexttok, "GET") || !strcmp(nexttok, "get")) {
-        request->METHOD = METHOD_GET;
-        nexttok = strtok(NULL, " ");
+    body_len = recv_len - request->header_len - 4;
 
-    } else if (!strcmp(nexttok, "HEAD") || !strcmp(nexttok, "head")) {
-        request->METHOD = METHOD_HEAD;
-        nexttok = strtok(NULL, " ");
+    if (!strncmp((char *)buf, "GET ", 4) || !strncmp((char *)buf, "get ", 4) ||
+            !strncmp((char *)buf, "HEAD ", 5) || !strncmp((char *)buf, "head ", 5)) {
+        uri = (uint8_t *)strchr((char *)buf, ' ') + 1;
+        while (*uri == ' ') {
+            uri++;
+        }
+        uri_len = (uint16_t)strcspn((char *)uri, " ");
+        // The request target has to be in the header and shorter than the URI buffer
+        if ((uri_len == 0) || (uri_len >= MAX_URI_SIZE) || (uri + uri_len > buf + request->header_len)) {
+            return;
+        }
+        memcpy(request->URI, uri, uri_len);
+        request->URI[uri_len] = 0;
+        request->METHOD = ((buf[0] == 'G') || (buf[0] == 'g')) ? METHOD_GET : METHOD_HEAD;
+    } else if (!strncmp((char *)buf, "POST ", 5) || !strncmp((char *)buf, "post ", 5)) {
+        uri = buf + 5;
+        uri_len = recv_len - 5;
+        request->uri_header_len = request->header_len - 5;
 
-    } else if (!strcmp(nexttok, "POST") || !strcmp(nexttok, "post")) {
-        nexttok = strtok(NULL, "\0");
+        if (request->content_len <= body_len) {
+            // The whole body was received, it has to be stored in the URI buffer
+            uri_len = request->uri_header_len + 4 + request->content_len;
+            request->uri_body_len = request->content_len;
+            if (uri_len >= uri_size) {
+                return;
+            }
+        } else if (uri_len >= uri_size) {
+            // File upload: only the header is used
+            uri_len = uri_size - 1;
+        }
+        // The URI buffer of the POST request is extended to the end of request_size
+        uri_buf = request->URI;
+        memcpy(uri_buf, uri, uri_len);
+        uri_buf[uri_len] = 0;
         request->METHOD = METHOD_POST;
-    } else {
-        request->METHOD = METHOD_ERR;
     }
-
-    if (!nexttok) {
-        request->METHOD = METHOD_ERR;
-        return;
-    }
-    strcpy((char *)request->URI, nexttok);
-#endif
 }
 
-#ifdef _OLD_
 /**
     @brief	get next parameter value in the request
+    @return	HTTP_PARAM_OK: param_buf is updated, HTTP_PARAM_NOT_FOUND, HTTP_PARAM_INVALID: the value doesn't fit param_buf
 */
-uint8_t * get_http_param_value(
-    char* uri,
-    char* param_name
-) {
-    char tempURI[MAX_URI_SIZE];
-    uint8_t * name = 0;
+int get_http_param_value(st_http_request * request, const char * param_name, char * param_buf, uint16_t param_size) {
+    const uint8_t * body;
+    const uint8_t * body_end;
+    const uint8_t * end;
+    uint16_t name_len;
+    uint16_t len;
 
-
-    if (!uri || !param_name) {
-        return 0;
+    if (!request || !param_name || !param_buf) {
+        return HTTP_PARAM_INVALID;
     }
 
-    strcpy((char*)tempURI, uri);
-    if ((name = (uint8_t *)strstr(tempURI, param_name))) {
-        name += strlen(param_name) + 1; // strlen(para_name) + strlen("=")
-        if ((name = (uint8_t *)strtok((char *)name, "& \r\n\t\0"))) {
-            unescape_http_url((char *)name);
-            replacetochar(name, '+', ' ');
+    name_len = strlen(param_name);
+    body = request->URI + request->uri_header_len + 4;
+    body_end = body + request->uri_body_len;
+
+    // The name has to be at the start of the body or behind '&', and followed by '='
+    while (body < body_end) {
+        end = memchr(body, '&', body_end - body);
+        if (end == NULL) {
+            end = body_end;
         }
-    }
-#ifdef _HTTPPARSER_DEBUG_
-    printf("  %s=%s", param_name, name);
-#endif
 
-    return name;
+        if (((end - body) > name_len) && !memcmp(body, param_name, name_len) && (body[name_len] == '=')) {
+            body += name_len + 1;
+            len = end - body;
+            if ((len >= param_size) || (memchr(body, 0, len) != NULL)) {
+                return HTTP_PARAM_INVALID;
+            }
+            memcpy(param_buf, body, len);
+            param_buf[len] = 0;
+            replacetochar((uint8_t *)param_buf, '+', ' ');  // '+' of the escaped character is not a space
+            unescape_http_url(param_buf);
+#ifdef _HTTPPARSER_DEBUG_
+            printf("  %s=%s\r\n", param_name, param_buf);
+#endif
+            return HTTP_PARAM_OK;
+        }
+        body = end + 1;
+    }
+
+    return HTTP_PARAM_NOT_FOUND;
 }
-#else
+
 /**
-    @brief	get next parameter value in the request
+    @brief	get the requested URI name
+    @return	0: success, -1: the name doesn't fit uri_buf (not changed)
 */
-uint8_t * get_http_param_value(char* uri, char* param_name, char* param_buf) {
-
-    uint8_t * name = 0;
-    uint8_t * ret = param_buf;
-    uint8_t * pos2;
-    uint16_t len = 0, content_len = 0;
-    uint8_t tmp_buf[10] = {0x00, };
-
-    if (!uri || !param_name) {
-        return 0;
-    }
-
-    /***************/
-    mid(uri, "Content-Length: ", "\r\n", (char *)tmp_buf);
-    content_len = ATOI(tmp_buf, 10);
-    uri = strstr(uri, "\r\n\r\n");
-    uri += 4;
-    uri[content_len] = 0;
-    /***************/
-
-    if ((name = (uint8_t *)strstr(uri, param_name))) {
-        name += strlen(param_name) + 1;
-        pos2 = (uint8_t*)strstr((char*)name, "&");
-        if (!pos2) {
-            pos2 = name + strlen((char*)name);
-        }
-        len = pos2 - name;
-
-        if (len) {
-            ret[len] = 0;
-            strncpy((char*)ret, (char*)name, len);
-            unescape_http_url((char *)ret);
-            replacetochar(ret, '+', ' ');
-            //ret[len] = 0;
-            //ret[strlen((int8*)ret)] = 0;
-            //printf("len=%d\r\n",len);
-        } else {
-            ret[0] = 0;
-        }
-    } else {
-        return 0;
-    }
-#ifdef _HTTPPARSER_DEBUG_
-    printf("  %s=%s\r\n", param_name, ret);
-#endif
-    return ret;
-}
-#endif
-
-#ifdef _OLD_
-uint8_t * get_http_uri_name(uint8_t * uri) {
-    char tempURI[MAX_URI_SIZE];
-    uint8_t * uri_name;
+int get_http_uri_name(const uint8_t * uri, uint8_t * uri_buf, uint16_t uri_buf_size) {
+    uint16_t len;
 
     if (!uri) {
-        return 0;
+        return -1;
     }
 
-    strcpy(tempURI, (char *)uri);
-
-    uri_name = (uint8_t *)strtok(tempURI, " ?");
-
-    if (strcmp((char *)uri_name, "/")) {
-        uri_name++;
+    len = (uint16_t)strcspn((const char *)uri, " ?");
+    if (!((len == 1) && (uri[0] == '/')) && (len > 0)) {
+        uri++;
+        len--;
     }
-
-#ifdef _HTTPPARSER_DEBUG_
-    printf("  uri_name = %s\r\n", uri_name);
-#endif
-
-    return uri_name;
-}
-#else
-
-uint8_t get_http_uri_name(uint8_t * uri, uint8_t * uri_buf) {
-    uint8_t * uri_ptr;
-    if (!uri) {
-        return 0;
+    if (len >= uri_buf_size) {
+        return -1;
     }
-
-    strcpy((char *)uri_buf, (char *)uri);
-
-    uri_ptr = (uint8_t *)strtok((char *)uri_buf, " ?");
-
-    if (strcmp((char *)uri_ptr, "/")) {
-        uri_ptr++;
-    }
-    strcpy((char *)uri_buf, (char *)uri_ptr);
+    memcpy(uri_buf, uri, len);
+    uri_buf[len] = 0;
 
 #ifdef _HTTPPARSER_DEBUG_
     printf("  uri_name = %s\r\n", uri_buf);
 #endif
 
-    return 1;
+    return 0;
 }
 
-#endif
-
-void inet_addr_(uint8_t * addr, uint8_t *ip) {
-    uint8_t i;
-    uint8_t taddr[30];
-    uint8_t * nexttok;
-    uint8_t num;
-
-    strcpy((char *)taddr, (char *)addr);
-
-    nexttok = taddr;
-    for (i = 0; i < 4 ; i++) {
-        nexttok = (uint8_t *)strtok((char *)nexttok, ".");
-        if (nexttok[0] == '0' && nexttok[1] == 'x') {
-            num = ATOI(nexttok + 2, 0x10);
-        } else {
-            num = ATOI(nexttok, 10);
-        }
-        ip[i] = num;
-        nexttok = NULL;
-    }
+/**
+    @brief	convert the dotted decimal string into the IP address
+    @return	0: success, -1: invalid string (ip is not changed)
+*/
+int inet_addr_(uint8_t * addr, uint8_t *ip) {
+    return is_ipaddr(addr, ip) ? 0 : -1;
 }
 
 
@@ -406,25 +446,38 @@ uint16_t ATOI(
 }
 
 /**
-    @brief Check strings and then execute callback function by each string.
+    @brief Get the string between s1 and s2.
     @param src The information of URI
     @param s1 The start string to be researched
     @param s2 The end string to be researched
     @param sub The string between s1 and s2
-    @return The length value atfer working
+    @param sub_size The size of sub including the null terminator
+    @return The length of the string, -1: not found or the string doesn't fit (sub is not changed)
 */
-void mid(char* src, char* s1, char* s2, char* sub) {
-    char* sub1;
-    char* sub2;
-    uint16_t n;
+int mid(const char* src, const char* s1, const char* s2, char* sub, uint16_t sub_size) {
+    const char* sub1;
+    const char* sub2;
+    size_t n;
 
-    sub1 = strstr((char*)src, (char*)s1);
-    sub1 += strlen((char*)s1);
-    sub2 = strstr((char*)sub1, (char*)s2);
+    sub1 = strstr(src, s1);
+    if (sub1 == NULL) {
+        return -1;
+    }
+    sub1 += strlen(s1);
 
-    n = sub2 - sub1;
-    strncpy((char*)sub, (char*)sub1, n);
+    sub2 = strstr(sub1, s2);
+    if (sub2 == NULL) {
+        return -1;
+    }
+
+    n = (size_t)(sub2 - sub1);
+    if (n >= sub_size) {
+        return -1;
+    }
+    memcpy(sub, sub1, n);
     sub[n] = '\0';
+
+    return (int)n;
 }
 
 ////////////////////////////////////////////////////////////////////

@@ -28,6 +28,9 @@
 
 /* Subscription number */
 #define MQTT_SUBSCRIPTION_MAX_NUM 3
+
+/* Waiting time for the rest of a packet, the transport receive doesn't wait */
+#define MQTT_RECV_POLLING_TIMEOUT_MS (2000U)
 #define AWS_MQTT_DEBUG 0
 
 

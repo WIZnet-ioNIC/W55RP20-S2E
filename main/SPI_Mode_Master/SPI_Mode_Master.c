@@ -94,6 +94,7 @@ int main() {
     // Make the SPI pins available to picotool
     bi_decl(bi_4pins_with_func(PICO_SPI_RX_PIN, PICO_SPI_TX_PIN, PICO_SPI_SCK_PIN, PICO_SPI_CSN_PIN, GPIO_FUNC_SPI));
 
+#if 0
     // Initialize output buffer
     for (size_t i = 0; i < BUF_LEN; ++i) {
         out_buf[i] = (i % 10) + 0x30;
@@ -101,6 +102,7 @@ int main() {
             out_buf[i] = '\n';
         }
     }
+#endif
 
 #if 0 // ATCMD test
     for (size_t i = 0; ; ++i) {
@@ -117,15 +119,40 @@ int main() {
 
     gpio_set_irq_enabled_with_callback(SPI_RECV_PIN, GPIO_IRQ_EDGE_FALL, true, &spi_irq_callback);
 
+#if 0
+    in_buf[0] = '0';
+    in_buf[1] = '1';
+    in_buf[2] = '2';
+    in_buf[3] = '3';
+    in_buf[4] = '4';
+    in_buf[5] = '5';
+    in_buf[6] = '6';
+    in_buf[7] = '7';
+    in_buf[8] = '8';
+    in_buf[9] = '9';
+    in_buf[10] = 'A';
+    in_buf[11] = 'B';
+    data_send(in_buf, 12);
+#endif
 
+#if 0   //send only
+    while (1) {
+        sleep_ms(10);
+        data_send(in_buf, 12);
+    }
+#endif
+
+#if 1 // loopback
     while (1) {
         if (spi_read_triggered) {
+            //sleep_ms(1);
             read_length = data_read(in_buf);
             data_send(in_buf, read_length);
             spi_read_triggered = false;
             //printf("%d ", read_length);
         }
     }
+#endif
 }
 
 static void RP2040_Init(void) {

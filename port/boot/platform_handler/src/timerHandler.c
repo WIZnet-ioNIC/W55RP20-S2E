@@ -25,6 +25,7 @@ static volatile time_t devtime_msec = 0;
 
 extern uint8_t factory_flag;
 static uint32_t factory_time;
+static volatile uint8_t flag_factory_reset = 0;
 
 extern uint8_t flag_s2e_application_running;
 struct repeating_timer timer;
@@ -41,7 +42,7 @@ bool repeating_timer_callback(struct repeating_timer *t) {
 
     seg_timer_msec();		        // [msec] time counter for SEG (S2E)
     segcp_timer_msec();		        // [msec] time counter for SEGCP (Config)
-    //device_timer_msec();	        // [msec] time counter for DeviceHandler (fw update)
+    device_timer_msec();	        // [msec] time counter for DeviceHandler (fw update)
 
     gpio_handler_timer_msec();
 
@@ -81,14 +82,20 @@ bool repeating_timer_callback(struct repeating_timer *t) {
             factory_flag = 0;
             factory_time = 0;
         } else if (factory_time >= FACTORY_RESET_TIME_MS) {
-            /* Factory Reset */
-            device_set_factory_default();
-            NVIC_SystemReset();
+            /* Factory Reset: This is the alarm IRQ, the flash is changed by the main context (device_process_factory_reset_request) */
+            factory_flag = 0;
+            factory_time = 0;
+            flag_factory_reset = 1;
         }
     }
 #endif
 
     return true;
+}
+
+// Check the factory reset request from the timer IRQ, called by the main context
+uint8_t get_factory_reset_request(void) {
+    return flag_factory_reset;
 }
 
 void delay_ms(uint32_t ms) {

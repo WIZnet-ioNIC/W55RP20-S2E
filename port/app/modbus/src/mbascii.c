@@ -12,6 +12,9 @@ volatile uint8_t mb_state_ascii_finish;
 #define MB_SER_PDU_ADDR_OFF     0       /*!< Offset of slave address in Ser-PDU. */
 #define MB_SER_PDU_PDU_OFF      1       /*!< Offset of Modbus-PDU in Ser-PDU. */
 
+#define MB_ASCII_ADU_SIZE_MAX   255     /*!< Address + PDU(253) + LRC */
+#define MB_ASCII_MBAP_SIZE      6       /*!< MBAP header in front of the address (unit ID) */
+
 typedef enum {
     STATE_RX_IDLE,              /*!< Receiver is in idle state. */
     STATE_RX_RCV,               /*!< Frame is beeing received. */
@@ -31,6 +34,10 @@ extern uint8_t g_send_buf[DATA_BUF_SIZE];
 volatile uint8_t *ucASCIIBuf = g_send_buf + 7;
 
 static eMBRcvState eRcvState;
+
+/* The received frame, it must not share the position and the buffer with the transmission */
+static volatile uint16_t usASCIIRcvPos;
+static uint8_t aucASCIIRcvBuf[MB_ASCII_MBAP_SIZE + MB_ASCII_ADU_SIZE_MAX];
 
 uint8_t prvucMBCHAR2BIN(uint8_t ucCharacter) {
     if ((ucCharacter >= '0') && (ucCharacter <= '9')) {
@@ -70,25 +77,34 @@ uint8_t prvucMBLRC(uint8_t * pucFrame, uint16_t usLen) {
 }
 
 static bool mbASCIIPackage(uint8_t * pucRcvAddress, uint8_t ** pucFrame, uint16_t * pusLength) {
+    uint8_t * pucADU = &aucASCIIRcvBuf[MB_ASCII_MBAP_SIZE];
+    uint16_t usADUSize = usASCIIRcvPos / 2;
     uint16_t count;
-    for (count = 0; count < usASCIIBufferPos; count++) {
-        if (count % 2) {
-            pucASCIIBufferCur[(uint16_t)(count / 2)] |= prvucMBCHAR2BIN(ucASCIIBuf[count]);
-        } else {
-            pucASCIIBufferCur[count / 2] = (uint8_t)(prvucMBCHAR2BIN(ucASCIIBuf[count]) << 4);
-        }
-    }
-    if (prvucMBLRC((uint8_t *) pucASCIIBufferCur, usASCIIBufferPos / 2) == 0) {
-        *pucRcvAddress = pucASCIIBufferCur[MB_SER_PDU_ADDR_OFF];
-        *pusLength = (uint16_t)(usASCIIBufferPos / 2 - MB_SER_PDU_PDU_OFF - MB_SER_PDU_SIZE_LRC);
-        *pucFrame = (uint8_t *) & pucASCIIBufferCur[MB_SER_PDU_PDU_OFF];
+    uint8_t ucHigh;
+    uint8_t ucLow;
 
+    if ((usASCIIRcvPos % 2) || (usADUSize < MB_SER_PDU_SIZE_MIN) || (usADUSize > MB_ASCII_ADU_SIZE_MAX)) {
+        return FALSE;
+    }
+
+    for (count = 0; count < usADUSize; count++) {
+        ucHigh = prvucMBCHAR2BIN(ucASCIIBuf[count * 2]);
+        ucLow = prvucMBCHAR2BIN(ucASCIIBuf[count * 2 + 1]);
+        if ((ucHigh > 0x0F) || (ucLow > 0x0F)) {
+            return FALSE;
+        }
+        pucADU[count] = (uint8_t)((ucHigh << 4) | ucLow);
+    }
+
+    if (prvucMBLRC(pucADU, usADUSize) == 0) {
+        *pucRcvAddress = pucADU[MB_SER_PDU_ADDR_OFF];
+        *pusLength = (uint16_t)(usADUSize - MB_SER_PDU_PDU_OFF - MB_SER_PDU_SIZE_LRC);
+        *pucFrame = &pucADU[MB_SER_PDU_PDU_OFF];
         return TRUE;
     }
 
     return FALSE;
 }
-
 
 bool MBascii2tcpFrame(void) {
     uint8_t pucRcvAddress;
@@ -127,17 +143,17 @@ void ASCII_Uart_RX(void) {
 
         switch (eRcvState) {
         case STATE_RX_IDLE:
-            usASCIIBufferPos = 0;
+            usASCIIRcvPos = 0;
             if (ucByte == MB_ASCII_START) {
                 eRcvState = STATE_RX_RCV;
             }
             break;
         case STATE_RX_RCV:
-            if (usASCIIBufferPos < MB_SER_PDU_SIZE_MAX) {
+            if (usASCIIRcvPos < MB_SER_PDU_SIZE_MAX) {
                 if (ucByte == MB_ASCII_DEFAULT_CR) {
                     eRcvState = STATE_RX_END;
                 } else {
-                    ucASCIIBuf[usASCIIBufferPos++] = ucByte;
+                    ucASCIIBuf[usASCIIRcvPos++] = ucByte;
                 }
             } else {
                 eRcvState = STATE_RX_ERROR;
@@ -151,6 +167,10 @@ void ASCII_Uart_RX(void) {
             }
             break;
         case STATE_RX_ERROR:
+            /* The frame is too long, wait for the end of the frame */
+            if (ucByte == MB_ASCII_DEFAULT_LF) {
+                eRcvState = STATE_RX_IDLE;
+            }
             break;
         default:
             break;

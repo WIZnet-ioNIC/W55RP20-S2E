@@ -128,6 +128,18 @@ static const char 	ERROR_REQUEST_PAGE[] = "HTTP/1.1 400 OK\r\nContent-Type: text
 //#define MAX_URI_SIZE	1461
 #define MAX_URI_SIZE	128
 
+#define HTTP_CONTENT_LEN_DIGITS		9
+
+/* check_http_request() */
+#define HTTP_REQ_COMPLETE			0
+#define HTTP_REQ_INCOMPLETE			1
+#define HTTP_REQ_INVALID			2
+
+/* get_http_param_value() */
+#define HTTP_PARAM_OK				0
+#define HTTP_PARAM_NOT_FOUND		1
+#define HTTP_PARAM_INVALID			2
+
 typedef struct _st_http_request {
     uint8_t	METHOD;						/**< request method(METHOD_GET...). */
     uint8_t	TYPE;						/**< request type(PTYPE_HTML...).   */
@@ -135,24 +147,26 @@ typedef struct _st_http_request {
     uint8_t *buf;
     uint16_t header_len;
     uint16_t recv_len;
+    uint32_t content_len;				/**< Content-Length */
+    uint16_t uri_header_len;			/**< length of the header stored in URI (POST) */
+    uint16_t uri_body_len;				/**< length of the body stored in URI (POST) */
+    uint8_t has_content_len;
     uint8_t	URI[MAX_URI_SIZE];			/**< request file name.             */
 } st_http_request;
 
 // HTTP Parsing functions
 void unescape_http_url(char * url);								/* convert escape character to ascii */
-void parse_http_request(st_http_request *, uint8_t *);			/* parse request from peer */
+int check_http_request(const uint8_t *, uint16_t, uint16_t);		/* check whether the request is complete */
+void parse_http_request(st_http_request *, uint8_t *, uint16_t, uint16_t);	/* parse request from peer */
 void find_http_uri_type(uint8_t *, uint8_t *);					/* find MIME type of a file */
 void make_http_response_head(char *, char, uint32_t);			/* make response header */
-uint8_t * get_http_param_value(char* uri, char* param_name, char* param_buf);	/* get the user-specific parameter value */
-uint8_t get_http_uri_name(uint8_t * uri, uint8_t * uri_buf);	/* get the requested URI name */
-#ifdef _OLD_
-uint8_t * get_http_uri_name(uint8_t * uri);
-#endif
+int get_http_param_value(st_http_request *, const char * param_name, char * param_buf, uint16_t param_size);	/* get the user-specific parameter value */
+int get_http_uri_name(const uint8_t * uri, uint8_t * uri_buf, uint16_t uri_buf_size);	/* get the requested URI name */
 
 // Utility functions
 uint16_t ATOI(uint8_t * str, uint8_t base);
-void mid(char* src, char* s1, char* s2, char* sub);
-void inet_addr_(uint8_t * addr, uint8_t * ip);
+int mid(const char* src, const char* s1, const char* s2, char* sub, uint16_t sub_size);
+int inet_addr_(uint8_t * addr, uint8_t * ip);
 
 #ifdef __cplusplus
 }

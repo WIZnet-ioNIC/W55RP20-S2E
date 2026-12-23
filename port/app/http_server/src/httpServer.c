@@ -11,6 +11,7 @@
 
 #include "common.h"
 #include "deviceHandler.h"
+#include "port_common.h"
 
 #ifdef	_USE_SDCARD_
 #include "ff.h" 	// header file for FatFs library (FAT file system)
@@ -55,11 +56,15 @@ void httpServer_Sockinit(uint8_t cnt, uint8_t * socklist);
 static uint8_t getHTTPSocketNum(uint8_t seqnum);
 static int8_t getHTTPSequenceNum(uint8_t socket);
 static int8_t http_disconnect(uint8_t sn);
+static int http_send(uint8_t s, uint8_t * buf, uint16_t len);
+static void http_socket_status_reset(uint8_t seqnum);
 
 static void http_process_handler(uint8_t s, st_http_request * p_http_request);
 static void send_http_response_header(uint8_t s, uint8_t content_type, uint32_t body_len, uint16_t http_status);
 static void send_http_response_body(uint8_t s, uint8_t * uri_name, uint8_t * buf, uint32_t start_addr, uint32_t file_len);
 static void send_http_response_cgi(uint8_t s, uint8_t * buf, uint8_t * http_body, uint16_t file_len);
+
+static int receive_http_request(uint8_t s, uint8_t * buf, uint16_t * recv_len);
 
 /*****************************************************************************
     Public functions
@@ -120,7 +125,8 @@ void reg_httpServer_cbfunc(void(*mcu_reset)(void), void(*wdt_reset)(void)) {
 void httpServer_run(uint8_t seqnum) {
     uint8_t s;	// socket number
     uint16_t len;
-    uint32_t gettime = 0;
+    TickType_t start;
+    int req_status;
 
 #ifdef _HTTPSERVER_DEBUG_
     uint8_t destip[4] = {0, };
@@ -139,24 +145,27 @@ void httpServer_run(uint8_t seqnum) {
         // Interrupt clear
         if (getSn_IR(s) & Sn_IR_CON) {
             setSn_IR(s, Sn_IR_CON);
+            http_socket_status_reset(seqnum);   // The state of the previous connection must not be reused
         }
+        HTTPSock_Status[seqnum].alive_tick = xTaskGetTickCount();
 
         // HTTP Process states
         switch (HTTPSock_Status[seqnum].sock_status) {
 
         case STATE_HTTP_IDLE :
-            if ((len = getSn_RX_RSR(s)) > 0) {
-                if (len > CONFIG_BUF_SIZE) {
-                    len = CONFIG_BUF_SIZE;
-                }
-                len = recv(s, (uint8_t *)http_request, len);
+            if (getSn_RX_RSR(s) > 0) {
+                req_status = receive_http_request(s, (uint8_t *)http_request, &len);
 
-                *(((uint8_t *)http_request) + len) = '\0';
+                if ((req_status != HTTP_REQ_COMPLETE) && (getSn_SR(s) != SOCK_ESTABLISHED)) {
+                    break;    // The peer closed the connection before the request was completed
+                }
 
                 PRT_HTTP("http len = %d\r\n", len);
                 PRT_HTTP("http_request buf = %s\r\n", http_request);
-                parse_http_request(parsed_http_request, (uint8_t *)http_request);
-                parsed_http_request->recv_len = len;
+                parse_http_request(parsed_http_request, (uint8_t *)http_request, len, HTTP_BUF_SIZE);
+                if (req_status != HTTP_REQ_COMPLETE) {
+                    parsed_http_request->METHOD = METHOD_ERR;
+                }
                 parsed_http_request->socket = s;
 
 #ifdef _HTTPSERVER_DEBUG_
@@ -173,15 +182,21 @@ void httpServer_run(uint8_t seqnum) {
 
                 http_process_handler(s, parsed_http_request);
 
-                gettime = get_httpServer_timecount();
+                start = xTaskGetTickCount();
                 // Check the TX socket buffer for End of HTTP response sends
-                while (getSn_TX_FSR(s) != (getSn_TxMAX(s))) {
-                    if ((get_httpServer_timecount() - gettime) > 3) {
+                while ((getSn_SR(s) == SOCK_ESTABLISHED) && (getSn_TX_FSR(s) != (getSn_TxMAX(s)))) {
+                    if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(HTTP_SEND_TIMEOUT_MS)) {
 #ifdef _HTTPSERVER_DEBUG_
                         printf("> HTTPSocket[%d] : [State] STATE_HTTP_REQ_DONE: TX Buffer clear timeout\r\n", s);
 #endif
+                        close(s);   // The peer doesn't receive the response
                         break;
                     }
+                    vTaskDelay(1);
+                }
+                if (getSn_SR(s) == SOCK_CLOSED) {
+                    http_socket_status_reset(seqnum);
+                    break;
                 }
 
                 if (HTTPSock_Status[seqnum].file_len > 0) {
@@ -189,6 +204,8 @@ void httpServer_run(uint8_t seqnum) {
                 } else {
                     HTTPSock_Status[seqnum].sock_status = STATE_HTTP_RES_DONE;    // Send the 'HTTP response' end
                 }
+            } else if ((xTaskGetTickCount() - HTTPSock_Status[seqnum].conn_tick) > pdMS_TO_TICKS(HTTP_IDLE_TIMEOUT_MS)) {
+                http_disconnect(s);     // The connection without a request must not occupy the socket
             }
             break;
 
@@ -199,6 +216,7 @@ void httpServer_run(uint8_t seqnum) {
 #endif
             // Repeatedly send remaining data to client
             send_http_response_body(s, 0, http_response, 0, 0);
+            HTTPSock_Status[seqnum].conn_tick = xTaskGetTickCount();
 
             if (HTTPSock_Status[seqnum].file_len == 0) {
                 HTTPSock_Status[seqnum].sock_status = STATE_HTTP_RES_DONE;
@@ -234,13 +252,18 @@ void httpServer_run(uint8_t seqnum) {
         printf("> HTTPSocket[%d] : ClOSE_WAIT\r\n", s);	// if a peer requests to close the current connection
 #endif
         disconnect(s);
+        if ((xTaskGetTickCount() - HTTPSock_Status[seqnum].alive_tick) > pdMS_TO_TICKS(HTTP_CLOSE_TIMEOUT_MS)) {
+            close(s);
+        }
         break;
 
     case SOCK_CLOSED:
 #ifdef _HTTPSERVER_DEBUG_
         printf("> HTTPSocket[%d] : CLOSED\r\n", s);
 #endif
-        if (socket(s, Sn_MR_TCP, DEVICE_HTTP_PORT, 0x00) == s) { /* Reinitialize the socket */
+        http_socket_status_reset(seqnum);
+        // The blocking socket waits for the peer without limit
+        if (socket(s, Sn_MR_TCP, DEVICE_HTTP_PORT, SF_IO_NONBLOCK) == s) { /* Reinitialize the socket */
 #ifdef _HTTPSERVER_DEBUG_
             printf("> HTTPSocket[%d] : OPEN\r\n", s);
 #endif
@@ -248,13 +271,19 @@ void httpServer_run(uint8_t seqnum) {
         break;
 
     case SOCK_INIT:
+        HTTPSock_Status[seqnum].alive_tick = xTaskGetTickCount();
         listen(s);
         break;
 
     case SOCK_LISTEN:
+        HTTPSock_Status[seqnum].conn_tick = xTaskGetTickCount();
+        HTTPSock_Status[seqnum].alive_tick = HTTPSock_Status[seqnum].conn_tick;
         break;
 
-    default :
+    default :   // The connection is being opened or closed
+        if ((xTaskGetTickCount() - HTTPSock_Status[seqnum].alive_tick) > pdMS_TO_TICKS(HTTP_CLOSE_TIMEOUT_MS)) {
+            close(s);
+        }
         break;
 
     } // end of switch
@@ -267,6 +296,97 @@ void httpServer_run(uint8_t seqnum) {
 ////////////////////////////////////////////
 // Private Functions
 ////////////////////////////////////////////
+// Receive the request until it is completed: The request may be divided into several TCP segments
+static int receive_http_request(uint8_t s, uint8_t * buf, uint16_t * recv_len) {
+    TickType_t start = xTaskGetTickCount();
+    int32_t rlen;
+    uint16_t len;
+    uint16_t total = 0;
+    int ret = HTTP_REQ_INCOMPLETE;
+
+    buf[0] = '\0';
+    while (ret == HTTP_REQ_INCOMPLETE) {
+        if ((len = getSn_RX_RSR(s)) > 0) {
+            if (len > HTTP_BUF_SIZE - total) {
+                len = HTTP_BUF_SIZE - total;
+            }
+            rlen = recv(s, buf + total, len);
+            if (rlen <= 0) {
+                ret = HTTP_REQ_INVALID;
+                break;
+            }
+            total += (uint16_t)rlen;
+            buf[total] = '\0';
+
+            ret = check_http_request(buf, total, HTTP_BUF_SIZE);
+            if ((ret == HTTP_REQ_INCOMPLETE) && (total >= HTTP_BUF_SIZE)) {
+                ret = HTTP_REQ_INVALID;
+            }
+        } else if (getSn_SR(s) != SOCK_ESTABLISHED) {
+            ret = HTTP_REQ_INVALID;
+        }
+
+        if (ret == HTTP_REQ_INCOMPLETE) {
+            if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(HTTP_RECV_TIMEOUT_MS)) {
+                ret = HTTP_REQ_INVALID;
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+        }
+    }
+
+    *recv_len = total;
+    return ret;
+}
+
+static void http_socket_status_reset(uint8_t seqnum) {
+    HTTPSock_Status[seqnum].sock_status = STATE_HTTP_IDLE;
+    HTTPSock_Status[seqnum].file_start = 0;
+    HTTPSock_Status[seqnum].file_len = 0;
+    HTTPSock_Status[seqnum].file_offset = 0;
+    HTTPSock_Status[seqnum].conn_tick = xTaskGetTickCount();
+    HTTPSock_Status[seqnum].alive_tick = HTTPSock_Status[seqnum].conn_tick;
+}
+
+/**
+    @brief Send all data by the non-blocking socket, the socket is closed when the peer doesn't receive the data
+    @return 0: success, -1: failed
+*/
+static int http_send(uint8_t s, uint8_t * buf, uint16_t len) {
+    TickType_t start = xTaskGetTickCount();
+    uint16_t sent = 0;
+    uint16_t size;
+    int32_t ret;
+    uint8_t state;
+
+    while (sent < len) {
+        state = getSn_SR(s);
+        if ((state != SOCK_ESTABLISHED) && (state != SOCK_CLOSE_WAIT)) {
+            return -1;
+        }
+        size = len - sent;
+        if (size > getSn_TxMAX(s)) {
+            size = getSn_TxMAX(s);
+        }
+        if (getSn_TX_FSR(s) >= size) {  // send() doesn't wait
+            ret = send(s, buf + sent, size);
+            if (ret < 0) {
+                return -1;
+            }
+            if (ret > 0) {
+                sent += (uint16_t)ret;
+                continue;
+            }
+        }
+        if ((xTaskGetTickCount() - start) > pdMS_TO_TICKS(HTTP_SEND_TIMEOUT_MS)) {
+            close(s);
+            return -1;
+        }
+        vTaskDelay(1);
+    }
+    return 0;
+}
+
 static void send_http_response_header(uint8_t s, uint8_t content_type, uint32_t body_len, uint16_t http_status) {
     switch (http_status) {
     case STATUS_OK: 		// HTTP/1.1 200 OK
@@ -304,7 +424,7 @@ static void send_http_response_header(uint8_t s, uint8_t content_type, uint32_t 
 #ifdef _HTTPSERVER_DEBUG_
         printf("> HTTPSocket[%d] : [Send] HTTP Response Header [ %d ]byte\r\n", s, (uint16_t)strlen((char *)http_response));
 #endif
-        send(s, http_response, strlen((char *)http_response));
+        http_send(s, http_response, strlen((char *)http_response));
     }
 }
 
@@ -423,9 +543,7 @@ static void send_http_response_body(uint8_t s, uint8_t * uri_name, uint8_t * buf
     printf("> HTTPSocket[%d] : [Send] HTTP Response body [ %ld ]byte\r\n", s, send_len);
 #endif
 
-    if (send_len) {
-        send(s, buf, send_len);
-    } else {
+    if ((send_len == 0) || (http_send(s, buf, send_len) < 0)) {
         flag_datasend_end = 1;
     }
 
@@ -454,12 +572,16 @@ static void send_http_response_cgi(uint8_t s, uint8_t * buf, uint8_t * http_body
 #ifdef _HTTPSERVER_DEBUG_
     printf("> HTTPSocket[%d] : HTTP Response Header + Body - CGI\r\n", s);
 #endif
-    send_len = sprintf((char *)buf, "%s%d\r\n\r\n%s", RES_CGIHEAD_OK, file_len, http_body);
+    // http_body may not have a null terminator
+    send_len = snprintf((char *)buf, HTTP_BUF_SIZE, "%s%d\r\n\r\n%.*s", RES_CGIHEAD_OK, file_len, (int)file_len, http_body);
+    if (send_len >= HTTP_BUF_SIZE) {
+        send_len = HTTP_BUF_SIZE - 1;
+    }
 #ifdef _HTTPSERVER_DEBUG_
     printf("> HTTPSocket[%d] : HTTP Response Header + Body - send len [ %d ]byte\r\n", s, send_len);
 #endif
 
-    send(s, buf, send_len);
+    http_send(s, buf, send_len);
 }
 
 
@@ -501,7 +623,10 @@ static void http_process_handler(uint8_t s, st_http_request * p_http_request) {
 
     case METHOD_HEAD :
     case METHOD_GET :
-        get_http_uri_name(p_http_request->URI, uri_buf);
+        if (get_http_uri_name(p_http_request->URI, uri_buf, sizeof(uri_buf)) < 0) {
+            send_http_response_header(s, 0, 0, STATUS_BAD_REQ);
+            break;
+        }
         uri_name = uri_buf;
 
         if (!strcmp((char *)uri_name, "/")) {
@@ -586,7 +711,10 @@ static void http_process_handler(uint8_t s, st_http_request * p_http_request) {
         break;
 
     case METHOD_POST :
-        mid((char *)p_http_request->URI, "/", " HTTP", (char *)uri_buf);
+        if (mid((char *)p_http_request->URI, "/", " HTTP", (char *)uri_buf, sizeof(uri_buf)) < 0) {
+            send_http_response_header(s, 0, 0, STATUS_BAD_REQ);
+            break;
+        }
         uri_name = uri_buf;
         find_http_uri_type(&p_http_request->TYPE, uri_name);	// Check file type (HTML, TEXT, GIF, JPEG are included)
 
@@ -601,7 +729,9 @@ static void http_process_handler(uint8_t s, st_http_request * p_http_request) {
 #ifdef _HTTPSERVER_DEBUG_
             printf("> HTTPSocket[%d] : [CGI: %s] / Response len [ %ld ]byte\r\n", s, content_found ? "Content found" : "Content not found", file_len);
 #endif
-            if (content_found && (file_len <= (DATA_BUF_SIZE - (strlen(RES_CGIHEAD_OK) +8)))) {
+            if (content_found == HTTP_BAD_REQUEST) {
+                send_http_response_header(s, 0, 0, STATUS_BAD_REQ);
+            } else if (content_found && (file_len <= (DATA_BUF_SIZE - (strlen(RES_CGIHEAD_OK) +8)))) {
                 send_http_response_cgi(s, pHTTP_TX, http_response, (uint16_t)file_len);
 
                 // Reset the H/W for apply to the change configuration information

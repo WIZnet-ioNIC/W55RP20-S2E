@@ -17,7 +17,7 @@ typedef enum {
 
 
 void read_storage(teDATASTORAGE stype, void *data, uint16_t size);
-void write_storage(teDATASTORAGE stype, uint32_t addr, void *data, uint16_t size);
-void erase_storage(teDATASTORAGE stype);
+int write_storage(teDATASTORAGE stype, uint32_t addr, void *data, uint16_t size);
+int erase_storage(teDATASTORAGE stype);
 
 #endif /* STORAGEHANDLER_H_ */

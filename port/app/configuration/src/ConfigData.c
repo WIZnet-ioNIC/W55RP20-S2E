@@ -22,6 +22,8 @@
 
 #include "mbedtls/ssl.h"
 
+#define SSL_RECV_TIMEOUT_MAX    60000   // SSL_RECV_MAX_TIMEOUT
+
 static DevConfig dev_config;
 uint8_t mac[] = {MAC_OUI0, MAC_OUI1, MAC_OUI2, 0xAA, 0xBB, 0xCC};
 extern volatile uint16_t modeswitch_gap_time;
@@ -209,6 +211,104 @@ void set_DevConfig_to_factory_value(void) {
     dev_config.devConfigVer = DEV_CONFIG_VER;//DEV_CONFIG_VER;
 }
 
+/**
+    @brief Check the enumerated fields of the configuration data before they are used as a table index.
+    @return 1: All fields are in the valid range / 0: Out of range
+*/
+uint8_t devconfig_validate_ranges(const DevConfig * config) {
+    if (config->network_connection.working_mode > MQTTS_CLIENT_MODE) {
+        return 0;
+    }
+    if (config->network_connection.local_port == 0) {
+        return 0;
+    }
+    if (config->serial_option.baud_rate >= BAUD_TABLE_SIZE) {
+        return 0;
+    }
+    if (config->serial_option.data_bits > word_len8) {
+        return 0;
+    }
+    if (config->serial_option.parity > parity_even) {
+        return 0;
+    }
+    if (config->serial_option.stop_bits > stop_bit2) {
+        return 0;
+    }
+    if (config->serial_option.flow_control > flow_reverserts) {
+        return 0;
+    }
+    if (config->serial_option.protocol > modbus_ascii) {
+        return 0;
+    }
+
+    return 1;
+}
+
+#define TERMINATE_STRING(field)     ((field)[sizeof(field) - 1] = 0)
+
+/**
+    @brief Correct the stored values before they are used: The values out of the range are replaced with the factory values,
+           all strings are terminated. The stored data is not changed until the next save.
+*/
+void devconfig_correct_ranges(DevConfig * config) {
+    if (config->network_connection.working_mode > MQTTS_CLIENT_MODE) {
+        config->network_connection.working_mode = TCP_SERVER_MODE;
+    }
+    if (config->serial_option.baud_rate >= BAUD_TABLE_SIZE) {
+        config->serial_option.baud_rate = baud_115200;
+    }
+    if (config->serial_option.data_bits > word_len8) {
+        config->serial_option.data_bits = word_len8;
+    }
+    if (config->serial_option.parity > parity_even) {
+        config->serial_option.parity = parity_none;
+    }
+    if (config->serial_option.stop_bits > stop_bit2) {
+        config->serial_option.stop_bits = stop_bit1;
+    }
+    if (config->serial_option.flow_control > flow_reverserts) {
+        config->serial_option.flow_control = flow_none;
+    }
+    if (config->serial_option.protocol > modbus_ascii) {
+        config->serial_option.protocol = SEG_SERIAL_PROTOCOL_NONE;
+    }
+    if (config->mqtt_option.qos > 2) {
+        config->mqtt_option.qos = 0;
+    }
+
+    // The length is used to read the flash sector
+    if (config->ssl_option.rootca_len >= FLASH_SECTOR_SIZE) {
+        config->ssl_option.rootca_len = 0;
+    }
+    if (config->ssl_option.clica_len >= FLASH_SECTOR_SIZE) {
+        config->ssl_option.clica_len = 0;
+    }
+    if (config->ssl_option.pkey_len >= FLASH_SECTOR_SIZE) {
+        config->ssl_option.pkey_len = 0;
+    }
+    if (config->ssl_option.recv_timeout > SSL_RECV_TIMEOUT_MAX) {
+        config->ssl_option.recv_timeout = 2000;
+    }
+
+    TERMINATE_STRING(config->device_common.device_name);
+    TERMINATE_STRING(config->config_common.pw_search);
+    TERMINATE_STRING(config->network_connection.dns_domain_name);
+    TERMINATE_STRING(config->tcp_option.pw_connect);
+    TERMINATE_STRING(config->device_option.pw_setting);
+    TERMINATE_STRING(config->device_option.device_alias);
+    TERMINATE_STRING(config->device_option.device_group);
+    TERMINATE_STRING(config->device_option.device_serial_connect_data);
+    TERMINATE_STRING(config->device_option.device_serial_disconnect_data);
+    TERMINATE_STRING(config->device_option.device_eth_connect_data);
+    TERMINATE_STRING(config->mqtt_option.pub_topic);
+    TERMINATE_STRING(config->mqtt_option.sub_topic_0);
+    TERMINATE_STRING(config->mqtt_option.sub_topic_1);
+    TERMINATE_STRING(config->mqtt_option.sub_topic_2);
+    TERMINATE_STRING(config->mqtt_option.user_name);
+    TERMINATE_STRING(config->mqtt_option.password);
+    TERMINATE_STRING(config->mqtt_option.client_id);
+}
+
 void load_DevConfig_from_storage(void) {
     read_storage(STORAGE_CONFIG, &dev_config, sizeof(DevConfig));
     read_storage(STORAGE_MAC, dev_config.network_common.mac, 6);
@@ -239,6 +339,8 @@ void load_DevConfig_from_storage(void) {
         device_raw_reboot();
     }
 
+    devconfig_correct_ranges(&dev_config);
+
     if ((dev_config.serial_option.flow_control == flow_rtsonly) || (dev_config.serial_option.flow_control == flow_reverserts)) { // Edit for supporting RTS only in 17/3/28 , recommend adapting to WIZ750SR
         dev_config.serial_option.uart_interface = UART_IF_RS422;    //temporarily set RS422, Actual setting is done in DATA0_UART_Configuration.
     } else {
@@ -255,7 +357,16 @@ void load_DevConfig_from_storage(void) {
     set_device_status(ST_OPEN);
 }
 
-void save_DevConfig_to_storage(void) {
+/**
+    @brief Save the configuration data, it is read again and compared (__USE_SAFE_SAVE__)
+    @return FLASH_RET_OK: Saved / FLASH_RET_ERR: Failed
+*/
+int save_DevConfig_to_storage(void) {
+    // The bank copy flag is stored only when bank 1 has a complete image
+    if ((dev_config.firmware_update.fwup_copy_flag != SEGCP_DISABLE) && (device_fwup_image_check() < 0)) {
+        dev_config.firmware_update.fwup_copy_flag = SEGCP_DISABLE;
+    }
+
     //erase_storage(STORAGE_CONFIG);
 #ifndef __USE_SAFE_SAVE__
     write_storage(STORAGE_CONFIG, 0, (uint8_t *)&dev_config, sizeof(DevConfig));
@@ -263,18 +374,19 @@ void save_DevConfig_to_storage(void) {
     DevConfig *dev_config_tmp = pvPortMalloc(sizeof(DevConfig));
     uint8_t update_success = SEGCP_DISABLE;
     uint8_t retry_cnt = 0;
+    int write_ret;
 
     if (dev_config_tmp == NULL) {
         PRT_SEGCP(" > Error: Memory allocation failed for dev_config_tmp\r\n");
-        return;
+        return FLASH_RET_ERR;
     }
     memset(dev_config_tmp, 0x00, sizeof(DevConfig));
     do {
-        write_storage(STORAGE_CONFIG, 0, (uint8_t *)&dev_config, sizeof(DevConfig));
+        write_ret = write_storage(STORAGE_CONFIG, 0, (uint8_t *)&dev_config, sizeof(DevConfig));
         read_storage(STORAGE_CONFIG, dev_config_tmp, sizeof(DevConfig));
 
 #endif
-    if (memcmp(&dev_config, dev_config_tmp, sizeof(DevConfig)) == 0) { // Config-data set is successfully updated.
+    if ((write_ret == FLASH_RET_OK) && memcmp(&dev_config, dev_config_tmp, sizeof(DevConfig)) == 0) { // Config-data set is successfully updated.
         update_success = SEGCP_ENABLE;
     } else {
         retry_cnt++;
@@ -286,6 +398,7 @@ void save_DevConfig_to_storage(void) {
     }
 } while (update_success != SEGCP_ENABLE);
 vPortFree(dev_config_tmp);
+return (update_success == SEGCP_ENABLE) ? FLASH_RET_OK : FLASH_RET_ERR;
 }
 
 void get_DevConfig_value(void *dest, const void *src, uint16_t size) {
@@ -393,6 +506,19 @@ void set_dhcp_mode(void) {
     dev_config->network_option.dhcp_use = 1;
 }
 
+#define MAC_INPUT_POLL_MS   10
+
+/*  D-14b (A), SA-36: the watchdog runs from the start of the App. The production tool may take any time to send
+    the MAC address, so this wait polls the UART and keeps the watchdog alive. A hang anywhere else during the
+    initialisation still resets the device. */
+static uint8_t mac_input_getc(void) {
+    while (!uart_is_readable(UART_ID)) {
+        device_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(MAC_INPUT_POLL_MS));
+    }
+    return (uint8_t)uart_getc(UART_ID);
+}
+
 void check_mac_address(void) {
     DevConfig *dev_config = get_DevConfig_pointer();
     uint8_t buf[12], vt, temp;
@@ -404,7 +530,7 @@ void check_mac_address(void) {
         platform_uart_puts(temp_buf, strlen(temp_buf));
 
         while (1) {
-            vt = uart_getc(UART_ID);
+            vt = mac_input_getc();
             if (vt == 'S') {
                 temp = 'R';
                 platform_uart_puts(&temp, 1);
@@ -412,7 +538,7 @@ void check_mac_address(void) {
             }
         }
         for (vi = 0; vi < 12; vi++) {
-            buf[vi] = uart_getc(UART_ID);
+            buf[vi] = mac_input_getc();
         }
         platform_uart_puts(buf, 12);
         platform_uart_puts("\r\n", 2);
@@ -421,8 +547,9 @@ void check_mac_address(void) {
             mac[vi] = get_hex(buf[vj], buf[vj + 1]);
         }
 
-        erase_flash_sector(FLASH_MAC_ADDR);
-        write_flash(FLASH_MAC_ADDR, mac, 6);
+        if ((erase_flash_sector(FLASH_MAC_ADDR) != FLASH_RET_OK) || (write_flash(FLASH_MAC_ADDR, mac, 6) != FLASH_RET_OK)) {
+            PRT_ERR("Failed to write the MAC address\r\n");
+        }
 
         sprintf((char *)dev_config->device_option.device_alias, "%s-%02X%02X%02X%02X%02X%02X",
                 dev_config->device_common.device_name,

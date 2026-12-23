@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "port_common.h"
 #include "common.h"
+#include "WIZnet_board.h"
 
 //#define _UART_DEBUG_
 
@@ -97,6 +98,12 @@ enum protocol {
     modbus_rtu = 1,
     modbus_ascii = 2
 };
+
+#if (DEVICE_BOARD_NAME == W232N)
+#define BAUD_TABLE_SIZE     (baud_230400 + 1)
+#else
+#define BAUD_TABLE_SIZE     baud_max
+#endif
 
 extern uint32_t baud_table[];
 extern uint8_t word_len_table[];

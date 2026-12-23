@@ -24,19 +24,34 @@ void flash_critical_section_init(void) {
     critical_section_init(&g_flash_cri_sec);
 }
 
-void write_flash(uint32_t addr, uint8_t * data, uint32_t data_len) {
+// Only the application banks and the parameters can be changed
+static int flash_range_check(uint32_t addr, uint32_t len) {
+    const uint32_t start = FLASH_START_ADDR_BANK0_OFFSET;
+    const uint32_t end = FLASH_MAC_ADDR + FLASH_SECTOR_SIZE;
+
+    if ((addr < start) || (addr >= end) || (addr % FLASH_SECTOR_SIZE) || (len > end - addr)) {
+        return FLASH_RET_ERR;
+    }
+    return FLASH_RET_OK;
+}
+
+int write_flash(uint32_t addr, uint8_t * data, uint32_t data_len) {
     uint32_t i, access_len;
 
     if (data == NULL || data_len == 0) {
         PRT_ERR("Invalid parameters\r\n");
-        return;
+        return FLASH_RET_ERR;
+    }
+    if (flash_range_check(addr, data_len) != FLASH_RET_OK) {
+        PRT_ERR("Invalid flash address\r\n");
+        return FLASH_RET_ERR;
     }
 
     //PRT_INFO("write_flash: addr = 0x%08X, data_len = %d\r\n", addr, data_len);
     flash_buf = malloc(FLASH_SECTOR_SIZE);
     if (flash_buf == NULL) {
         PRT_ERR("Failed to allocate flash buffer\r\n");
-        return;
+        return FLASH_RET_ERR;
     }
 
     if ((data_len % FLASH_SECTOR_SIZE) == 0) {
@@ -59,6 +74,8 @@ void write_flash(uint32_t addr, uint8_t * data, uint32_t data_len) {
         }
     }
     free(flash_buf);
+
+    return FLASH_RET_OK;
 }
 
 void read_flash(uint32_t addr, uint8_t *data, uint32_t data_len) {
@@ -66,10 +83,15 @@ void read_flash(uint32_t addr, uint8_t *data, uint32_t data_len) {
     memcpy(data, (void *)addr, data_len);
 }
 
-void erase_flash_sector(uint32_t addr) {
+int erase_flash_sector(uint32_t addr) {
+    if (flash_range_check(addr, FLASH_SECTOR_SIZE) != FLASH_RET_OK) {
+        PRT_ERR("Invalid flash address\r\n");
+        return FLASH_RET_ERR;
+    }
     flash_critical_section_lock();
     flash_range_erase(addr, FLASH_SECTOR_SIZE);
     flash_critical_section_unlock();
+    return FLASH_RET_OK;
 }
 
 void erase_flash_bank(uint8_t bank_num) {

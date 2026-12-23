@@ -6,58 +6,56 @@
 
 
 uint8_t is_ipaddr(uint8_t * ipaddr, uint8_t * ret_ip) {
-    uint8_t i = 0;
-    uint8_t dotcnt = 0;
+    uint8_t ip[4] = {0, };
+    uint8_t octet = 0;
+    uint8_t digits = 0;
     uint16_t tval = 0;
-    uint8_t len = strlen((char *)ipaddr);
+    size_t i;
+    // Bounded scan: The shortest form is "0.0.0.0" and the longest form is "255.255.255.255".
+    size_t len = strnlen((char *)ipaddr, IPADDR_STR_MAX + 1);
 
-    uint8_t tmp[3] = {0, };
-    uint8_t tmpcnt = 0;
-
-    if (len > 15 || len < 7) {
+    if (len > IPADDR_STR_MAX || len < IPADDR_STR_MIN) {
         return 0;
     }
 
-    for (i = 0; i < len ; i++) {
+    for (i = 0; i < len; i++) {
         if (isdigit(ipaddr[i])) {
-            tval = (tval * 10) + ipaddr[i] - '0';
-            if (tval > 255) {
+            if (++digits > 3) {
                 return 0;
             }
-
-            // added for ret_ip arrary
-            tmp[tmpcnt++] = ipaddr[i];
-            if (tmpcnt > sizeof(tmp)) {
+            tval = (tval * 10) + (ipaddr[i] - '0');
+            if (tval > 255) {
                 return 0;
             }
         } else if (ipaddr[i] == '.') {
-            if (tval > 255) {
+            if (digits == 0 || octet >= 3) {
                 return 0;
             }
-            if (++dotcnt > 4) {
-                return 0;
-            }
+            ip[octet++] = (uint8_t)tval;
             tval = 0;
-
-            // added for ret_ip arrary
-            ret_ip[dotcnt - 1] = atoi((char *)tmp);
-            memset(tmp, 0x00, sizeof(tmp));
-            tmpcnt = 0;
+            digits = 0;
         } else {
             return 0;
         }
     }
-    // added for ret_ip arrary
-    ret_ip[dotcnt] = atoi((char *)tmp);
+
+    if (digits == 0 || octet != 3) {
+        return 0;
+    }
+    ip[octet] = (uint8_t)tval;
+
+    // The destination is updated only after the whole string has been validated.
+    memcpy(ret_ip, ip, sizeof(ip));
 
     return 1;
 }
 
 
 uint8_t is_hexstr(uint8_t * hexstr) {
-    uint8_t i = 0;
+    size_t i = 0;
+    size_t len = strlen((char *)hexstr);
 
-    for (i = 0; i < strlen((char *)hexstr); i++) {
+    for (i = 0; i < len; i++) {
         if (!isxdigit(hexstr[i])) {
             return 0;
         }
@@ -89,7 +87,7 @@ uint8_t is_macaddr(uint8_t * macstr, uint8_t * digitstr, uint8_t * mac) {
     uint8_t tmp_mac[6];
     uint8_t tmp_hexstr[4];
     uint8_t i = 0;
-    uint8_t len = strlen((char *)macstr);
+    size_t len = strlen((char *)macstr);
 
     if (macstr[0] == 0 || len != 17) {
         return 0;
@@ -100,7 +98,7 @@ uint8_t is_macaddr(uint8_t * macstr, uint8_t * digitstr, uint8_t * mac) {
         if (tmp_hexstr[2] == 0 || strchr((char *)digitstr, tmp_hexstr[2])) {
             tmp_hexstr[2] = 0;
             if (is_hexstr(tmp_hexstr)) {
-                str_to_hex(tmp_hexstr, &tmp_mac[i]);
+                str_to_hex(tmp_hexstr, &tmp_mac[i], sizeof(tmp_mac[i]));
             } else {
                 return 0;
             }
@@ -113,14 +111,18 @@ uint8_t is_macaddr(uint8_t * macstr, uint8_t * digitstr, uint8_t * mac) {
 }
 
 
-uint8_t str_to_hex(uint8_t * str, uint8_t * hex) {
-    uint8_t i;
-    uint8_t hexcnt = 0;
+uint8_t str_to_hex(uint8_t * str, uint8_t * hex, size_t hex_size) {
+    size_t i;
+    size_t hexcnt = 0;
     uint8_t hn, ln;
     uint8_t str_tmp[2];
-    uint8_t len = strlen((char *)str);
+    size_t len = strlen((char *)str);
 
-    if ((len & 0x01)  || (len > 16) || (*str == 0)) {
+    if ((len == 0) || (len & 0x01) || (len > hex_size * 2)) {
+        return 0;
+    }
+
+    if (!is_hexstr(str)) {
         return 0;
     }
 
@@ -136,6 +138,124 @@ uint8_t str_to_hex(uint8_t * str, uint8_t * hex) {
     }
 
     return 1;
+}
+
+
+/**
+    @brief Copy a string field with the destination size.
+    @param dst The destination field
+    @param dst_size The size of the destination field including the null terminator
+    @param src The source string
+    @param src_len The length of the source string (without the null terminator)
+    @return 1: Success / 0: The source doesn't fit, the destination is not changed
+*/
+uint8_t seg_copy_field(void * dst, size_t dst_size, const void * src, size_t src_len) {
+    if (src_len >= dst_size) {
+        return 0;
+    }
+
+    memcpy(dst, src, src_len);
+    ((uint8_t *)dst)[src_len] = 0;
+
+    return 1;
+}
+
+
+/**
+    @brief Check the domain name before it is stored or used for the DNS query.
+    @param domain The domain name
+    @param len The length of the domain name
+    @return 1: Valid / 0: Invalid character or invalid label length
+*/
+uint8_t is_domain_name(const uint8_t * domain, size_t len) {
+    size_t i;
+    size_t label_len = 0;
+    uint8_t dotcnt = 0;
+    uint8_t numeric = 1;
+
+    if (len == 0) {
+        return 0;
+    }
+
+    for (i = 0; i < len; i++) {
+        if (domain[i] == '.') {
+            if (label_len == 0) {
+                return 0;
+            }
+            label_len = 0;
+            dotcnt = 1;
+        } else if (isalnum(domain[i]) || (domain[i] == '-') || (domain[i] == '_')) {
+            if (++label_len > DNS_LABEL_MAX) {
+                return 0;
+            }
+            if (!isdigit(domain[i])) {
+                numeric = 0;
+            }
+        } else {
+            return 0;
+        }
+    }
+
+    // A malformed IP address is not a domain name, e.g., "192.168.11.3."
+    if (dotcnt && numeric) {
+        return 0;
+    }
+
+    return 1;
+}
+
+
+/**
+    @brief Clear a buffer which may hold a secret (key, password). The stores are done through a volatile pointer,
+           the compiler can't remove them even when the buffer is freed or goes out of scope right after.
+    @param buf The buffer
+    @param len The length of the buffer
+*/
+void secure_zero(void * buf, size_t len) {
+    volatile uint8_t * p = (volatile uint8_t *)buf;
+
+    while (len > 0) {
+        *p++ = 0;
+        len--;
+    }
+}
+
+
+/**
+    @brief Compare a received password with the stored one. The result is the same as
+           (input_len == strnlen(secret, secret_size)) && (memcmp(input, secret, input_len) == 0).
+           All secret_size bytes of the secret are read every time, the time depends only on input_len and secret_size,
+           not on the contents or the length of the secret. Only input_len bytes of the input are read.
+    @param input The received password, it doesn't have to be terminated
+    @param input_len The length of the received password
+    @param secret The stored password field, terminated within secret_size bytes or exactly secret_size bytes long
+    @param secret_size The size of the stored password field
+    @return 1: Equal / 0: Different
+*/
+uint8_t secure_pw_equal(const uint8_t * input, size_t input_len, const char * secret, size_t secret_size) {
+    const volatile uint8_t * s = (const volatile uint8_t *)secret;
+    uint8_t diff = 0;
+    uint8_t c;
+    uint8_t zero;
+    size_t i;
+
+    // The stored password can't be longer than its field, only the public length of the input is checked here
+    if (input_len > secret_size) {
+        return 0;
+    }
+
+    for (i = 0; i < secret_size; i++) {
+        c = s[i];
+        zero = (uint8_t)(((uint32_t)c - 1u) >> 8);  // 0xFF: c == 0, 0x00: c != 0 (without a branch)
+        if (i < input_len) {                         // The branch depends only on the public input length
+            diff |= (uint8_t)(c ^ input[i]);
+            diff |= zero;                            // The secret is shorter than the input
+        } else if (i == input_len) {
+            diff |= (uint8_t)~zero;                  // The secret is longer than the input
+        }
+    }
+
+    return (uint8_t)(diff == 0);
 }
 
 

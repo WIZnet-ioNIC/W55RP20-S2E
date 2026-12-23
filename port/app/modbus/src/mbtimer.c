@@ -2,7 +2,9 @@
 #include "mbtimer.h"
 #include "common.h"
 
-volatile eMBRcvState eRcvState;
+// The first character after the reset starts a frame: the receiver starts idle (Defect A, it was STATE_RX_INIT of
+// .bss, which no timer ended before the first response, so that response was dropped)
+volatile eMBRcvState eRcvState = STATE_RX_IDLE;
 repeating_timer_t g_mb_timer;
 
 volatile uint8_t mb_state_rtu_finish;

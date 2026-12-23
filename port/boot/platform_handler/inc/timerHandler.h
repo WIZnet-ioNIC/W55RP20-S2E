@@ -11,6 +11,7 @@
 //extern uint8_t flag_check_main_routine;
 
 void Timer_Configuration(void);
+uint8_t get_factory_reset_request(void);
 void delay_ms(uint32_t ms);
 
 ////////////////////////////////////////

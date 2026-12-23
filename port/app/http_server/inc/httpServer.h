@@ -48,6 +48,7 @@ extern "C" {
 #define HTTP_FAILED					0
 #define HTTP_OK						1
 #define HTTP_RESET					2
+#define HTTP_BAD_REQUEST			3
 
 /*********************************************
     HTTP Content NAME length
@@ -58,6 +59,15 @@ extern "C" {
     HTTP Timeout
 *********************************************/
 #define HTTP_MAX_TIMEOUT_SEC		3			// Sec.
+#define HTTP_RECV_TIMEOUT_MS		2000		// msec, waiting time for the rest of the request
+#define HTTP_SEND_TIMEOUT_MS		3000		// msec, waiting time for the peer to receive the response
+#define HTTP_IDLE_TIMEOUT_MS		5000		// msec, waiting time for the request after the connection
+#define HTTP_CLOSE_TIMEOUT_MS		5000		// msec, waiting time for the end of the connection
+
+/*********************************************
+    HTTP Buffer size (tx: HTTP_BUF_SIZE, rx: HTTP_BUF_SIZE + 1 for the null terminator)
+*********************************************/
+#define HTTP_BUF_SIZE				2048
 
 typedef enum {
     NONE,		///< Web storage none
@@ -73,6 +83,8 @@ typedef struct _st_http_socket {
     uint32_t 		file_len;
     uint32_t 		file_offset; // (start addr + sent size...)
     uint8_t			storage_type; // Storage type; Code flash, SDcard, Data flash ...
+    uint32_t 		conn_tick;    // The time of the connection or the last response
+    uint32_t 		alive_tick;   // The last time when the socket was established or waiting for the connection
 } st_http_socket;
 
 // Web content structure for file in code flash memory

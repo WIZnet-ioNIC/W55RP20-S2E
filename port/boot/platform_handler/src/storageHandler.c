@@ -22,44 +22,50 @@ void read_storage(teDATASTORAGE stype, void *data, uint16_t size) {
 }
 
 
-void write_storage(teDATASTORAGE stype, uint32_t addr, void *data, uint16_t size) {
+int write_storage(teDATASTORAGE stype, uint32_t addr, void *data, uint16_t size) {
+    int ret = FLASH_RET_ERR;
+
     switch (stype) {
     case STORAGE_MAC:
-        write_flash(FLASH_MAC_ADDR, data, size);
+        ret = write_flash(FLASH_MAC_ADDR, data, size);
         break;
 
     case STORAGE_CONFIG:
-        write_flash(FLASH_DEV_INFO_ADDR, data, size);
-        break;
-
-    case STORAGE_APPBOOT:
-        write_flash(addr, data, size);
+        ret = write_flash(FLASH_DEV_INFO_ADDR, data, size);
         break;
 
     case STORAGE_ROOTCA:
-        write_flash(FLASH_ROOTCA_ADDR, data, size);
+        ret = write_flash(FLASH_ROOTCA_ADDR, data, size);
         break;
 
     case STORAGE_CLICA:
-        write_flash(FLASH_CLICA_ADDR, data, size);
+        ret = write_flash(FLASH_CLICA_ADDR, data, size);
         break;
 
     case STORAGE_PKEY:
-        write_flash(FLASH_PRIKEY_ADDR, data, size);
+        ret = write_flash(FLASH_PRIKEY_ADDR, data, size);
         break;
     default:
         break;
     }
+
+    return ret;
 }
 
-void erase_storage(teDATASTORAGE stype) {
+/**
+    @brief Erase the storage
+    @return FLASH_RET_OK: Erased / FLASH_RET_ERR: Failed, or nothing was erased (MAC, boot area)
+*/
+int erase_storage(teDATASTORAGE stype) {
+    int ret = FLASH_RET_ERR;
+
     switch (stype) {
     case STORAGE_MAC:
         printf("can't erase MAC in f/w\r\n");
         break;
 
     case STORAGE_CONFIG:
-        erase_flash_sector(FLASH_DEV_INFO_ADDR);
+        ret = erase_flash_sector(FLASH_DEV_INFO_ADDR);
         break;
 
     case STORAGE_APPBOOT:
@@ -72,10 +78,17 @@ void erase_storage(teDATASTORAGE stype) {
         break;
 
     case STORAGE_ROOTCA:
-        erase_flash_sector(FLASH_ROOTCA_ADDR);
+        ret = erase_flash_sector(FLASH_ROOTCA_ADDR);
         break;
+
     case STORAGE_CLICA:
-        erase_flash_sector(FLASH_CLICA_ADDR);
+        ret = erase_flash_sector(FLASH_CLICA_ADDR);
+        break;
+
+    case STORAGE_PKEY:
+        ret = erase_flash_sector(FLASH_PRIKEY_ADDR);
+        break;
+
     default:
         break;
     }
@@ -83,13 +96,16 @@ void erase_storage(teDATASTORAGE stype) {
     if (stype == STORAGE_APPBANK) {
         PRT_INFO(" > STORAGE:ERASE_START APP Bank\r\n");
         erase_flash_bank(0);
+        ret = FLASH_RET_OK;
     } else if (stype == STORAGE_BINBANK) {
         erase_flash_bank(1);
         PRT_INFO(" > STORAGE:ERASE_START BIN Bank\r\n");
+        ret = FLASH_RET_OK;
     }
     PRT_INFO(" > STORAGE:ERASE_END\r\n");
 
 #ifdef __USE_WATCHDOG__
     watchdog_update();
 #endif
+    return ret;
 }

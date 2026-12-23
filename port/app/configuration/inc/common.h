@@ -8,13 +8,13 @@
 //////////////////////////////////
 /* Application Firmware Version */
 #define MAJOR_VER               1
-#define MINOR_VER               2
-#define MAINTENANCE_VER         3
+#define MINOR_VER               3
+#define MAINTENANCE_VER         0
 
 #define DEV_CONFIG_VER          104
 
 //#define STR_VERSION_STATUS      "Develop" // or "Stable"
-#define STR_VERSION_STATUS      "Develop"
+#define STR_VERSION_STATUS      "Stable"
 
 //////////////////////////////////
 // W5500 HW Socket Definition  //
@@ -88,7 +88,6 @@ typedef enum {ST_BOOT, ST_OPEN, ST_CONNECT, ST_UPGRADE, ST_ATMODE, ST_UDP} teDEV
 #define SSL_TCP_CLIENT_MODE  4
 #define MQTT_CLIENT_MODE  5
 #define MQTTS_CLIENT_MODE  6
-#define SSL_TCP_SERVER_MODE  7
 
 #define MQTT_TIMEOUT_MS                 400     // unit: ms
 

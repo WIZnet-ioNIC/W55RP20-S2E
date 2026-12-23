@@ -111,6 +111,26 @@ workspace already point at that location):
 code --install-extension raspberry-pi.raspberry-pi-pico
 ```
 
+The project needs pico-sdk 2.2.0. The SDK patch that older versions needed
+(the former `patches/001_pico-sdk_watchdog.patch`, now removed) is implemented
+in `main/common/w55_clock_init.c`, which also checks the SDK version at compile
+time, so the SDK is used as installed. To build with another SDK copy than the
+one of the VS Code extension, configure with
+`-DW55_PICO_SDK_PATH=<path to pico-sdk 2.2.0>`.
+
+The ioLibrary submodule is used without a patch: tag `v3.3.0` (commit
+`86f8d55`), as `git submodule update --init` checks it out. CMake stops with an
+error when `libraries/ioLibrary_Driver/Ethernet/socket.c` is not the v3.3.0
+file. The tag was first published on commit `6e04604`, which this project can't
+use; `git submodule update` checks out `86f8d55` also where that old tag was
+fetched. A working copy that still has the former `patches/002` applied to the
+old submodule commit needs that change dropped first:
+
+```powershell
+git -C libraries/ioLibrary_Driver checkout -- Ethernet/socket.c
+git submodule update libraries/ioLibrary_Driver
+```
+
 If you prefer to install them manually:
 
 ```powershell
@@ -119,6 +139,8 @@ git clone -b 2.2.0 https://github.com/raspberrypi/pico-sdk.git
 cd pico-sdk
 git submodule update --init
 # Then set PICO_SDK_PATH to the cloned folder
+# (when the VS Code extension is installed, its SDK is always selected:
+#  pass -DW55_PICO_SDK_PATH=<cloned folder> to CMake instead)
 
 # picotool 2.2.0
 git clone -b 2.2.0 https://github.com/raspberrypi/picotool.git

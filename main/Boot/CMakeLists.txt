@@ -11,6 +11,7 @@ target_link_libraries(${TARGET_NAME} PRIVATE
         BOOT_CONFIG_FILES
         BOOT_TIMER_FILES
         BOOT_PLATFORM_FILES
+        COMMON_SDK_RUNTIME_FILES
 )
 
 function(target_cl_options option)

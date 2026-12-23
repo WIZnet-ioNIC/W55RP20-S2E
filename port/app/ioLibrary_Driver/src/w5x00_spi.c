@@ -208,6 +208,13 @@ void wizchip_cris_initialize(void) {
     reg_wizchip_cris_cbfunc(wizchip_critical_section_lock, wizchip_critical_section_unlock);
 }
 
+/*  ioLibrary v3.3.0 takes the DHCP transaction ID from this source (socket(sn, mode, 0, flag) still numbers the ports
+    from 0xC000). Without one it calls rand() of the C library, which is never seeded here and is also used by seg.c
+    (TCP client port). */
+static uint16_t wizchip_rand16_pico(void) {
+    return (uint16_t)get_rand_32();
+}
+
 void wizchip_initialize(void) {
 #ifdef USE_SPI_PIO
     (*spi_handle)->frame_end();
@@ -226,6 +233,8 @@ void wizchip_initialize(void) {
 #ifdef USE_SPI_DMA
     reg_wizchip_spiburst_cbfunc(wizchip_read_burst, wizchip_write_burst);
 #endif
+    reg_wizchip_rand_cbfunc(wizchip_rand16_pico);
+
     /* W5x00 initialize */
 #if (_WIZCHIP_ == W5100S)
     uint8_t memsize[2][4] = {{2, 2, 2, 2}, {2, 2, 2, 2}};

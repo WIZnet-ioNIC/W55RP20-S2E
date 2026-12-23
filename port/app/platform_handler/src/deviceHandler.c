@@ -20,7 +20,7 @@
 #include "dns.h"
 #include "dhcp.h"
 
-uint16_t get_firmware_from_network(uint8_t sock, uint8_t * buf);
+int32_t get_firmware_from_network(uint8_t sock, uint8_t * buf);
 uint16_t get_firmware_from_server(uint8_t sock, uint8_t * server_ip, uint8_t * buf);
 
 void reset_fw_update_timer(void);
@@ -35,16 +35,88 @@ uint8_t g_recv_buf[DATA_BUF_SIZE];
 
 extern TimerHandle_t reset_timer;
 
-void device_set_factory_default(void) {
+#define FACTORY_ERASE_RETRY_MAX     3
+
+// The sector is erased only when every byte reads back as 0xFF
+static int is_flash_sector_erased(uint32_t addr) {
+    const volatile uint8_t *p = (const volatile uint8_t *)(XIP_BASE + addr);
+    uint32_t i;
+
+    for (i = 0; i < FLASH_SECTOR_SIZE; i++) {
+        if (p[i] != 0xFF) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/**
+    @brief Erase the Root CA, the client certificate and the private key (user factory reset only, T-0507).
+           A failed erase is tried again a limited number of times, it is never reported as success.
+    @return FLASH_RET_OK: All three sectors are erased / FLASH_RET_ERR: At least one sector was not erased
+*/
+static int erase_credential_storage(void) {
+    static const teDATASTORAGE stype[] = {STORAGE_ROOTCA, STORAGE_CLICA, STORAGE_PKEY};
+    static const uint32_t addr[] = {FLASH_ROOTCA_ADDR, FLASH_CLICA_ADDR, FLASH_PRIKEY_ADDR};
+    int ret = FLASH_RET_OK;
+    uint8_t i, retry;
+
+    for (i = 0; i < (sizeof(stype) / sizeof(stype[0])); i++) {
+        for (retry = 0; retry < FACTORY_ERASE_RETRY_MAX; retry++) {
+            if ((erase_storage(stype[i]) == FLASH_RET_OK) && is_flash_sector_erased(addr[i])) {
+                break;
+            }
+        }
+        if (retry >= FACTORY_ERASE_RETRY_MAX) {
+            PRT_ERR(" > FACTORY_RESET: Failed to erase the credential sector %d\r\n", i);
+            ret = FLASH_RET_ERR;
+        }
+    }
+    return ret;
+}
+
+/**
+    @brief Factory reset requested by the user (SEGCP FR, web, button). The automatic reset by the size of the stored
+           settings doesn't use this function: The certificates, the key and their lengths are kept there.
+    @return FLASH_RET_OK: Done / FLASH_RET_ERR: A credential sector was not erased or the settings were not saved
+*/
+int device_set_factory_default(void) {
+    DevConfig *dev_config = get_DevConfig_pointer();
+    int ret;
+
+    // Erased before the settings are saved: A power loss in between leaves the old lengths with erased sectors (TLS fails),
+    // never a key in the flash which the saved settings show as removed
+    ret = erase_credential_storage();
+
+    // A-2: The working mode is overwritten: Requested as a change before and after, so the readers stop at once and
+    // seg_task closes the session of the previous mode (a TLS session is never read as plain data until the reboot)
+    request_working_mode(dev_config->network_connection.working_mode);
     set_DevConfig_to_factory_value();
-    save_DevConfig_to_storage();
+    request_working_mode(dev_config->network_connection.working_mode);
+
+    // Cleared even when the erase failed: The previous credentials must not be used any more
+    dev_config->ssl_option.rootca_len = 0;
+    dev_config->ssl_option.clica_len = 0;
+    dev_config->ssl_option.pkey_len = 0;
+
+    // The pending bank copy and the size of the previous image are not kept (Q-12).
+    // device_fwup_finish() sets the size and the flag in the critical section too, the pair is never mixed.
+    taskENTER_CRITICAL();
+    memset(&dev_config->firmware_update, 0x00, sizeof(dev_config->firmware_update));
+    taskEXIT_CRITICAL();
+
+    if (save_DevConfig_to_storage() != FLASH_RET_OK) {
+        PRT_ERR(" > FACTORY_RESET: Failed to save the settings\r\n");
+        ret = FLASH_RET_ERR;
+    }
+    return ret;
 }
 
 
 void device_socket_termination(void) {
     uint8_t i;
     for (i = 0; i < _WIZCHIP_SOCK_NUM_; i++) {
-        process_socket_termination(i, SOCK_TERMINATION_DELAY, FALSE);
+        process_socket_termination(i, SOCK_TERMINATION_DELAY, SOCK_TERMINATION_REBOOT);
     }
 }
 
@@ -105,44 +177,187 @@ void jump_to_app(uint32_t app_addr) {
     asm volatile("bx %0"::"r"(reset_vector));
 }
 
+// Firmware update session: The update data is accepted only from the requester of the 'FW' command
+static uint8_t fwup_peer_ip[4] = {0, };
+static uint8_t fwup_peer_set = SEGCP_DISABLE;       // Disabled: Requested by the serial command, the first peer is accepted
+static uint8_t fwup_session_active = SEGCP_DISABLE;
+static uint32_t fwup_recv_size = 0;
+
+static uint32_t fwup_req_size = 0;                  // Requested size, DevConfig is updated only when the update is completed
+static uint32_t fwup_first_word = 0;
+static volatile uint8_t fwup_in_progress = SEGCP_DISABLE;
+
+// The request is rejected while an update is in progress, the size must not be changed during the reception
+int set_fwup_request(uint32_t size, const uint8_t * peer_ip) {
+    int ret = -1;
+
+    taskENTER_CRITICAL();
+    if (fwup_in_progress == SEGCP_DISABLE) {
+        fwup_req_size = size;
+        if (peer_ip != NULL) {
+            memcpy(fwup_peer_ip, peer_ip, sizeof(fwup_peer_ip));
+            fwup_peer_set = SEGCP_ENABLE;
+        } else {
+            memset(fwup_peer_ip, 0x00, sizeof(fwup_peer_ip));
+            fwup_peer_set = SEGCP_DISABLE;
+        }
+        ret = 0;
+    }
+    taskEXIT_CRITICAL();
+
+    return ret;
+}
+
+static void init_fwup_session(void) {
+    fwup_session_active = SEGCP_DISABLE;
+    fwup_recv_size = 0;
+}
+
+// Start the update of bank 1: The size and the flag of the previous image are not valid any more
+int device_fwup_begin(void) {
+    struct __firmware_update *fwupdate = (struct __firmware_update *) & (get_DevConfig_pointer()->firmware_update);
+    int ret = 0;
+
+    taskENTER_CRITICAL();
+    if (fwup_in_progress == SEGCP_ENABLE) {
+        ret = -1;
+    } else {
+        fwup_in_progress = SEGCP_ENABLE;
+    }
+    taskEXIT_CRITICAL();
+
+    if (ret == 0) {
+        fwupdate->fwup_size = 0;
+        fwupdate->fwup_copy_flag = 0;
+    }
+    return ret;
+}
+
+// Clear the size and the flag in the stored DevConfig, the unsaved settings in RAM are not stored.
+// The stored flag must not be left when bank 1 is erased, the boot code can't start with it.
+static int clear_stored_fwup_info(void) {
+    DevConfig *stored = pvPortMalloc(sizeof(DevConfig));
+    int ret = FLASH_RET_OK;
+    int locked;
+
+    if (stored == NULL) {
+        return FLASH_RET_ERR;
+    }
+
+    // The settings saved by the other task in the meantime must not be overwritten, shorter than the time of reset_timer
+    locked = segcp_lock(pdMS_TO_TICKS(1000));
+    read_storage(STORAGE_CONFIG, stored, sizeof(DevConfig));
+    if ((stored->config_common.packet_size == sizeof(DevConfig)) &&
+            ((stored->firmware_update.fwup_size != 0) || (stored->firmware_update.fwup_copy_flag != 0))) {
+        stored->firmware_update.fwup_size = 0;
+        stored->firmware_update.fwup_copy_flag = 0;
+        ret = write_storage(STORAGE_CONFIG, 0, stored, sizeof(DevConfig));
+
+        read_storage(STORAGE_CONFIG, stored, sizeof(DevConfig));
+        if ((stored->firmware_update.fwup_size != 0) || (stored->firmware_update.fwup_copy_flag != 0)) {
+            ret = FLASH_RET_ERR;
+        }
+    }
+    if (locked) {
+        segcp_unlock();
+    }
+    vPortFree(stored);
+
+    return ret;
+}
+
+// Write a sector of bank 1: The first word of the bank is kept erased, device_bank_check(1) fails until device_fwup_finish()
+int device_fwup_write_sector(uint32_t addr, uint8_t * data) {
+    if (addr == FLASH_START_ADDR_BANK1_OFFSET) {
+        if (clear_stored_fwup_info() != FLASH_RET_OK) {
+            return FLASH_RET_ERR;
+        }
+        memcpy(&fwup_first_word, data, sizeof(fwup_first_word));
+        memset(data, 0xFF, sizeof(fwup_first_word));
+    }
+    return write_flash(addr, data, FLASH_SECTOR_SIZE);
+}
+
+// The whole image was written: Validate bank 1 and set the bank copy flag
+int device_fwup_finish(uint32_t size) {
+    struct __firmware_update *fwupdate = (struct __firmware_update *) & (get_DevConfig_pointer()->firmware_update);
+
+    if ((size < sizeof(fwup_first_word)) || (size > FLASH_APP_BANK_SIZE)) {
+        return -1;
+    }
+    if (write_flash(FLASH_START_ADDR_BANK1_OFFSET, (uint8_t *)&fwup_first_word, sizeof(fwup_first_word)) != FLASH_RET_OK) {
+        return -1;
+    }
+    // A factory reset of the other task clears the pair in the critical section
+    taskENTER_CRITICAL();
+    fwupdate->fwup_size = size;
+    fwupdate->fwup_copy_flag = 1;
+    taskEXIT_CRITICAL();
+
+    return 0;
+}
+
+void device_fwup_end(void) {
+    fwup_in_progress = SEGCP_DISABLE;
+}
+
 
 uint8_t device_bank_update(void) {
-    struct __firmware_update *fwupdate = (struct __firmware_update *) & (get_DevConfig_pointer()->firmware_update);
     struct __serial_common *serial_common = (struct __serial_common *) & (get_DevConfig_pointer()->serial_common);
 
     uint8_t ret = DEVICE_FWUP_RET_PROGRESS;
-    uint16_t recv_len = 0;
+    int32_t recv_len = 0;
     static uint32_t write_fw_len;
     uint32_t f_addr;
     uint32_t remain_len = 0, buf_len = 0;
     uint8_t *temp_buf;
     uint8_t *recv_temp_buf;
 
-    if ((fwupdate->fwup_size == 0) || (fwupdate->fwup_size > FLASH_APP_BANK_SIZE)) {
+    if ((fwup_req_size == 0) || (fwup_req_size > FLASH_APP_BANK_SIZE)) {
         if (serial_common->serial_debug_en)
             PRT_INFO(" > SEGCP:BU_UPDATE:FAILED - Invalid firmware size: %ld bytes (Firmware size must be within %d bytes)\r\n",
-                     fwupdate->fwup_size,
+                     fwup_req_size,
                      FLASH_APP_BANK_SIZE);
 
         return DEVICE_FWUP_RET_FAILED;
     }
 
     if (serial_common->serial_debug_en) {
-        PRT_INFO(" > SEGCP:BU_UPDATE:NETWORK - Firmware size: [%ld] bytes\r\n", fwupdate->fwup_size);
+        PRT_INFO(" > SEGCP:BU_UPDATE:NETWORK - Firmware size: [%ld] bytes\r\n", fwup_req_size);
     }
 
     write_fw_len = 0;
     f_addr = FLASH_START_ADDR_BANK1_OFFSET;
-    set_stop_dhcp_flag(1);
-    close(SOCK_FWUPDATE);
-    xTimerStart(reset_timer, 0);
 
     temp_buf = pvPortMalloc(FLASH_SECTOR_SIZE);
-    memset(temp_buf, 0x00, FLASH_SECTOR_SIZE);
-
     recv_temp_buf = pvPortMalloc(FLASH_SECTOR_SIZE);
+    if ((temp_buf == NULL) || (recv_temp_buf == NULL)) {
+        PRT_ERR(" > SEGCP:BU_UPDATE:FAILED - Memory allocation\r\n");
+        vPortFree(temp_buf);
+        vPortFree(recv_temp_buf);
+        return DEVICE_FWUP_RET_FAILED;
+    }
+    memset(temp_buf, 0x00, FLASH_SECTOR_SIZE);
     memset(recv_temp_buf, 0x00, FLASH_SECTOR_SIZE);
 
+    if (device_fwup_begin() < 0) {
+        PRT_ERR(" > SEGCP:BU_UPDATE:FAILED - Update in progress\r\n");
+        vPortFree(temp_buf);
+        vPortFree(recv_temp_buf);
+        return DEVICE_FWUP_RET_FAILED;
+    }
+
+    // DHCP and DNS stop, the exchange in progress on socket 3 ends first (T-0608)
+    if (!net_sock3_claim_for_fwup()) {
+        PRT_ERR(" > SEGCP:BU_UPDATE:FAILED - Socket 3 in use\r\n");
+        device_fwup_end();
+        vPortFree(temp_buf);
+        vPortFree(recv_temp_buf);
+        return DEVICE_FWUP_RET_FAILED;
+    }
+    close(SOCK_FWUPDATE);
+    init_fwup_session();
+    xTimerStart(reset_timer, 0);
 
     do {
 
@@ -150,6 +365,11 @@ uint8_t device_bank_update(void) {
         device_wdt_reset();
 #endif
         recv_len = get_firmware_from_network(SOCK_FWUPDATE, recv_temp_buf);
+        if (recv_len < 0) {
+            PRT_ERR(" > SEGCP:BU_UPDATE:FAILED - Session closed\r\n");
+            ret = DEVICE_FWUP_RET_FAILED;
+            break;
+        }
         if (recv_len > 0) {
             xTimerReset(reset_timer, 0);
             if (buf_len + recv_len < FLASH_SECTOR_SIZE) {
@@ -161,7 +381,10 @@ uint8_t device_bank_update(void) {
                 memcpy(temp_buf + buf_len, recv_temp_buf, recv_len - remain_len);
 
                 PRT_INFO("Write_addr = 0x%08X\r\n", f_addr);
-                write_flash(f_addr, (uint8_t *)temp_buf, FLASH_SECTOR_SIZE);
+                if (device_fwup_write_sector(f_addr, (uint8_t *)temp_buf) != FLASH_RET_OK) {
+                    ret = DEVICE_FWUP_RET_FAILED;
+                    break;
+                }
                 f_addr += FLASH_SECTOR_SIZE;
 
                 memset(temp_buf, 0xFF, FLASH_SECTOR_SIZE);
@@ -169,27 +392,52 @@ uint8_t device_bank_update(void) {
                 buf_len = remain_len;
             }
             write_fw_len += recv_len;
+        } else {
+            // Q-10 B: Nothing received in this pass (not connected yet, or between two chunks). The SEGCP tasks (50..52)
+            // are above SEG_Recv / SEG_U2E / SEG_Timer (40..45) now: wait a tick instead of keeping the core (all of
+            // them were time-sliced on level 31 before)
+            vTaskDelay(1);
         }
-    } while (write_fw_len < fwupdate->fwup_size);
-    set_stop_dhcp_flag(0);
+    } while (write_fw_len < fwup_req_size);
 
-    PRT_INFO("write_fw_len = %ld, fwup_size = %ld bytes\r\n", write_fw_len, fwupdate->fwup_size);
-    if (write_fw_len == fwupdate->fwup_size) {
+    PRT_INFO("write_fw_len = %ld, fwup_size = %ld bytes\r\n", write_fw_len, fwup_req_size);
+    if ((ret != DEVICE_FWUP_RET_FAILED) && (write_fw_len == fwup_req_size)) {
         if (buf_len > 0) {
             PRT_INFO("buf_len > 0, Write_addr = 0x%08X\r\n", f_addr);
             delay_ms(10);
-            write_flash(f_addr, (uint8_t *)temp_buf, FLASH_SECTOR_SIZE);
+            if (device_fwup_write_sector(f_addr, (uint8_t *)temp_buf) != FLASH_RET_OK) {
+                ret = DEVICE_FWUP_RET_FAILED;
+            }
         }
+    } else {
+        ret = DEVICE_FWUP_RET_FAILED;
+    }
 
+    if ((ret != DEVICE_FWUP_RET_FAILED) && (device_fwup_finish(fwup_req_size) == 0)) {
         PRT_INFO(" > SEGCP:BU_UPDATE:SUCCESS\r\n");
 
-        fwupdate->fwup_copy_flag = 1;
-        ret = DEVICE_FWUP_RET_SUCCESS;
+        ret = DEVICE_FWUP_RET_SUCCESS;  // The next update is not allowed until the reboot
+    } else {
+        ret = DEVICE_FWUP_RET_FAILED;
+        close(SOCK_FWUPDATE);
+        set_stop_dhcp_flag(0);  // After the last use of socket 3. Success: kept until the reboot
+        device_fwup_end();
     }
+    fwup_req_size = 0;
     vPortFree(temp_buf);
     vPortFree(recv_temp_buf);
     xTimerStop(reset_timer, 0);
     return ret;
+}
+
+// The firmware size and bank 1 have to be valid before the bank copy flag is stored or used
+int device_fwup_image_check(void) {
+    struct __firmware_update *fwupdate = (struct __firmware_update *) & (get_DevConfig_pointer()->firmware_update);
+
+    if ((fwupdate->fwup_size == 0) || (fwupdate->fwup_size > FLASH_APP_BANK_SIZE)) {
+        return -1;
+    }
+    return device_bank_check(1);
 }
 
 int device_bank_copy(void) {
@@ -204,6 +452,7 @@ int device_bank_copy(void) {
             PRT_INFO(" > SEGCP:BU_COPY:FAILED - Invalid firmware size: %ld bytes (Firmware size must be within %d bytes)\r\n",
                      fwupdate->fwup_size,
                      FLASH_APP_BANK_SIZE);
+        return -1;
     }
 
     if (serial_common->serial_debug_en) {
@@ -213,8 +462,11 @@ int device_bank_copy(void) {
     f_addr_src = FLASH_START_ADDR_BANK1;
     f_addr_dst = FLASH_START_ADDR_BANK0_OFFSET;
 
-    for (write_fw_len = 0; write_fw_len < (fwupdate->fwup_size + FLASH_SECTOR_SIZE); write_fw_len += FLASH_SECTOR_SIZE) {
-        write_flash(f_addr_dst, (uint8_t *)f_addr_src, FLASH_SECTOR_SIZE);
+    // ceil(fwup_size / FLASH_SECTOR_SIZE) sectors
+    for (write_fw_len = 0; write_fw_len < fwupdate->fwup_size; write_fw_len += FLASH_SECTOR_SIZE) {
+        if (write_flash(f_addr_dst, (uint8_t *)f_addr_src, FLASH_SECTOR_SIZE) != FLASH_RET_OK) {
+            return -1;
+        }
         f_addr_dst += FLASH_SECTOR_SIZE;
         f_addr_src += FLASH_SECTOR_SIZE;
     }
@@ -258,13 +510,12 @@ uint16_t get_any_port(void) {
     return any_port;
 }
 
-uint16_t get_firmware_from_network(uint8_t sock, uint8_t * buf) {
-    struct __firmware_update *fwupdate = (struct __firmware_update *) & (get_DevConfig_pointer()->firmware_update);
+int32_t get_firmware_from_network(uint8_t sock, uint8_t * buf) {
     uint8_t len_buf[2] = {0, };
+    uint8_t peer_ip[4] = {0, };
     uint16_t len = 0;
+    int32_t recv_len = 0;
     uint8_t state = getSn_SR(sock);
-
-    static uint32_t recv_fwsize;
 
     switch (state) {
     case SOCK_INIT:
@@ -275,8 +526,25 @@ uint16_t get_firmware_from_network(uint8_t sock, uint8_t * buf) {
         break;
 
     case SOCK_ESTABLISHED:
+    case SOCK_CLOSE_WAIT:   // The data received before FIN is still valid
         if (getSn_IR(sock) & Sn_IR_CON) {
             setSn_IR(sock, Sn_IR_CON);
+        }
+
+        if (fwup_session_active == SEGCP_DISABLE) {
+            getSn_DIPR(sock, peer_ip);
+            if ((fwup_peer_set == SEGCP_ENABLE) && memcmp(peer_ip, fwup_peer_ip, sizeof(fwup_peer_ip))) {
+#ifdef _FWUP_DEBUG_
+                printf(" > SEGCP:UPDATE:REJECTED - %d.%d.%d.%d\r\n", peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3]);
+#endif
+                close(sock);    // Not the requester, keep waiting
+                return 0;
+            }
+            if ((state == SOCK_CLOSE_WAIT) && (getSn_RX_RSR(sock) == 0)) {
+                close(sock);    // Closed without any data, the session has not been started
+                return 0;
+            }
+            fwup_session_active = SEGCP_ENABLE;
         }
 
         // DATA_BUF_SIZE
@@ -284,38 +552,42 @@ uint16_t get_firmware_from_network(uint8_t sock, uint8_t * buf) {
             if (len > DATA_BUF_SIZE) {
                 len = DATA_BUF_SIZE;
             }
-            if (recv_fwsize + len > fwupdate->fwup_size) {
-                len = fwupdate->fwup_size - recv_fwsize;    // remain
+            if (len > fwup_req_size - fwup_recv_size) {
+                len = fwup_req_size - fwup_recv_size;    // remain
             }
 
-            len = recv(sock, buf, len);
-            recv_fwsize += len;
+            recv_len = recv(sock, buf, len);
+            if (recv_len < 0) {
+                return -1;
+            }
+            fwup_recv_size += recv_len;
 #ifdef _FWUP_DEBUG_
-            printf(" > SEGCP:UPDATE:RECV_LEN - %d bytes | [%d] bytes\r\n", len, recv_fwsize);
+            printf(" > SEGCP:UPDATE:RECV_LEN - %ld bytes | [%ld] bytes\r\n", recv_len, fwup_recv_size);
 #endif
             // Send ACK - receviced length - to configuration tool
-            len_buf[0] = (uint8_t)((0xff00 & len) >> 8); // endian-independent code: Datatype translation, byte order regardless
-            len_buf[1] = (uint8_t)(0x00ff & len);
+            len_buf[0] = (uint8_t)((0xff00 & recv_len) >> 8); // endian-independent code: Datatype translation, byte order regardless
+            len_buf[1] = (uint8_t)(0x00ff & recv_len);
+
             send(sock, len_buf, 2);
 
-            if (recv_fwsize >= fwupdate->fwup_size) {
+            if (fwup_recv_size >= fwup_req_size) {
 #ifdef _FWUP_DEBUG_
-                printf(" > SEGCP:UPDATE:NETWORK - UPDATE END | [%d] bytes\r\n", recv_fwsize);
+                printf(" > SEGCP:UPDATE:NETWORK - UPDATE END | [%ld] bytes\r\n", fwup_recv_size);
 #endif
                 // socket close
                 disconnect(sock);
             }
+        } else if (state == SOCK_CLOSE_WAIT) {
+            return -1;  // The session was closed before the end of the update
         }
-        break;
-
-    case SOCK_CLOSE_WAIT:
-        disconnect(sock);
         break;
 
     case SOCK_FIN_WAIT:
     case SOCK_CLOSED:
+        if (fwup_session_active == SEGCP_ENABLE) {
+            return -1;  // The data of a new session must not be appended to the previous session
+        }
         if (socket(sock, Sn_MR_TCP, DEVICE_FWUP_PORT, SF_TCP_NODELAY) == sock) {
-            recv_fwsize = 0;
             listen(sock);
 
 #ifdef _FWUP_DEBUG_
@@ -328,7 +600,7 @@ uint16_t get_firmware_from_network(uint8_t sock, uint8_t * buf) {
         break;
     }
 
-    return len;
+    return recv_len;
 }
 
 
@@ -371,7 +643,7 @@ void display_Dev_Info_main(void) {
     PRT_INFO("\t- TCP Retransmission retry: [%d]\r\n", getRCR());
 
     PRT_INFO(" - Search ID code: \r\n");
-    PRT_INFO("\t- %s: [%s]\r\n", (dev_config->config_common.pw_search != 0) ? "Enabled" : "Disabled", (dev_config->config_common.pw_search != 0) ? dev_config->config_common.pw_search : "None");
+    PRT_INFO("\t- %s\r\n", (dev_config->config_common.pw_search[0] != 0) ? STR_ENABLED : STR_DISABLED);
 
     PRT_INFO(" - Ethernet connection password: \r\n");
     PRT_INFO("\t- %s %s\r\n", (dev_config->tcp_option.pw_connect_en == 1) ? "Enabled" : "Disabled", "(TCP server / mixed mode only)");

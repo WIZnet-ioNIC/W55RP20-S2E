@@ -8,6 +8,7 @@ target_link_libraries(${TARGET_NAME} PRIVATE
         pico_stdlib 
         hardware_spi 
         hardware_clocks
+        COMMON_SDK_RUNTIME_FILES
 )
 
 function(target_cl_options option)

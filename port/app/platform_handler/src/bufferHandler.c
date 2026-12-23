@@ -78,9 +78,14 @@ int32_t data_buffer_getc_nonblk(void) {
 
 int32_t data_buffer_gets(uint8_t* buf, uint16_t bytes) {
     uint16_t lentot = 0, len1st = 0;
+    uint16_t used = BUFFER_USED_SIZE(data0_buffer_rx);  // Read once, it can be changed by the UART interrupt
 
-    lentot = bytes = MIN(BUFFER_USED_SIZE(data0_buffer_rx), bytes);
-    if (IS_BUFFER_OUT_SEPARATED(data0_buffer_rx) && (len1st = BUFFER_OUT_1ST_SIZE(data0_buffer_rx)) < bytes) {
+    if (bytes > used) {
+        bytes = used;
+    }
+    lentot = bytes;
+    if (IS_BUFFER_OUT_SEPARATED(data0_buffer_rx) && (BUFFER_OUT_1ST_SIZE(data0_buffer_rx) < bytes)) {
+        len1st = BUFFER_OUT_1ST_SIZE(data0_buffer_rx);  // Valid only when the first part is copied
         memcpy(buf, &BUFFER_OUT(data0_buffer_rx), len1st);
         BUFFER_OUT_MOVE(data0_buffer_rx, len1st);
         bytes -= len1st;

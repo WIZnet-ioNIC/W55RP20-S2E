@@ -48,6 +48,7 @@
 /* Private typedef -----------------------------------------------------------*/
 
 /* Private define ------------------------------------------------------------*/
+#define BANK_COPY_RETRY_MAX 3
 
 /* Private function prototypes -----------------------------------------------*/
 static void RP2040_Init(void);
@@ -65,6 +66,8 @@ extern uint8_t flag_process_dhcp_success;
 */
 int main(void) {
     DevConfig *dev_config = get_DevConfig_pointer();
+    uint8_t run_boot_mode = 0;
+    uint8_t retry;
 
     RP2040_Init();
 #ifdef UART_PIO_DEBUG
@@ -81,7 +84,40 @@ int main(void) {
 
     //while(!(stdio_usb_connected()));
 
-    if ((!boot_mode_pin_get() || ((device_bank_check(0) < 0) && (device_bank_check(1) < 0)))) {
+    if (!boot_mode_pin_get()) {
+        run_boot_mode = 1;
+    } else {
+        if (dev_config->firmware_update.fwup_copy_flag == 1) {
+            // Bank 0 must not be erased until the firmware size and bank 1 are checked
+            if (device_fwup_image_check() < 0) {
+                printf("device_fwup_image_check failed\r\n");
+            } else {
+                for (retry = 0; retry < BANK_COPY_RETRY_MAX; retry++) {
+                    erase_storage(STORAGE_APPBANK);
+                    if (device_bank_copy() == 0) {
+                        break;
+                    }
+                    printf("device_bank_copy failed\r\n");
+                }
+                if (retry >= BANK_COPY_RETRY_MAX) {
+                    // Bank 0 is not complete and must not be used. The copy is tried again at the next reset.
+                    erase_storage(STORAGE_APPBANK);
+                    run_boot_mode = 1;
+                }
+            }
+            if (!run_boot_mode) {
+                dev_config->firmware_update.fwup_copy_flag = 0;
+                write_storage(STORAGE_CONFIG, 0, dev_config, sizeof(DevConfig));
+            }
+        }
+
+        // The device can't run without the application, the boot mode is the only way to recover
+        if (device_bank_check(0) < 0) {
+            run_boot_mode = 1;
+        }
+    }
+
+    if (run_boot_mode) {
         PRT_INFO("Run Bootloader Config\r\n");
         set_device_status_all(ST_BOOT);
         RP2040_W5X00_Init();
@@ -92,6 +128,7 @@ int main(void) {
 
         while (check_phylink_status() == PHY_LINK_OFF) {
             sleep_ms(100);
+            device_process_factory_reset_request();     // The factory reset button works without the link
         }
         display_Dev_Info_header();
         display_Dev_Info_main();
@@ -109,7 +146,7 @@ int main(void) {
         display_Dev_Info_dhcp();
 
 #ifdef __USE_WATCHDOG__
-        watchdog_enable(DEVICE_WDT_TIMEOUT, 0);
+        watchdog_enable(DEVICE_WDT_TIMEOUT, 0);     // About 8.39 secs is applied, see DEVICE_WDT_TIMEOUT
 #endif
         while (1) {
             if (flag_check_phylink) {
@@ -119,6 +156,8 @@ int main(void) {
                 }
             }
             do_segcp();
+            // The factory reset by the button is requested in the timer IRQ and processed here
+            device_process_factory_reset_request();
             if (flag_process_dhcp_success == ON) {
                 DHCP_run();    // DHCP client handler for IP renewal
             }
@@ -127,21 +166,6 @@ int main(void) {
 #endif
         }
         return 0;
-    }
-
-    if (dev_config->firmware_update.fwup_copy_flag == 1) {
-        if (device_bank_check(1) < 0) {
-            printf("device_bank_check failed\r\n");
-            device_raw_reboot();
-        } else {
-            erase_storage(STORAGE_APPBANK);
-            if (device_bank_copy() < 0) {
-                printf("device_bank_copy failed\r\n");
-                device_raw_reboot();
-            }
-        }
-        dev_config->firmware_update.fwup_copy_flag = 0;
-        write_storage(STORAGE_CONFIG, 0, dev_config, sizeof(DevConfig));
     }
 
     printf("jump addr = 0x%08X\r\n", FLASH_START_ADDR_BANK0);

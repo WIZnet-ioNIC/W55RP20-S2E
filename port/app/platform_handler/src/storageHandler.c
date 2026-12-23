@@ -22,41 +22,54 @@ void read_storage(teDATASTORAGE stype, void *data, uint16_t size) {
 }
 
 
-void write_storage(teDATASTORAGE stype, uint32_t addr, void *data, uint16_t size) {
+int write_storage(teDATASTORAGE stype, uint32_t addr, void *data, uint16_t size) {
+    int ret = FLASH_RET_ERR;
+
     switch (stype) {
     case STORAGE_MAC:
-        write_flash(FLASH_MAC_ADDR, data, size);
+        ret = write_flash(FLASH_MAC_ADDR, data, size);
         break;
 
     case STORAGE_CONFIG:
-        write_flash(FLASH_DEV_INFO_ADDR, data, size);
+        ret = write_flash(FLASH_DEV_INFO_ADDR, data, size);
         break;
 
-    case STORAGE_APPBOOT:
-        write_flash(addr, data, size);
-        break;
-
+    // The certificates and the private key: The whole sector is written at once, the rest of it is erased (0xFF).
+    // Nothing of the previous (longer) data is left, and the data never runs into the next sector.
     case STORAGE_ROOTCA:
-        write_flash(FLASH_ROOTCA_ADDR, data, size);
+        if (size <= FLASH_SECTOR_SIZE) {
+            ret = write_flash_padded(FLASH_ROOTCA_ADDR, data, size);
+        }
         break;
 
     case STORAGE_CLICA:
-        write_flash(FLASH_CLICA_ADDR, data, size);
+        if (size <= FLASH_SECTOR_SIZE) {
+            ret = write_flash_padded(FLASH_CLICA_ADDR, data, size);
+        }
         break;
 
     case STORAGE_PKEY:
-        write_flash(FLASH_PRIKEY_ADDR, data, size);
+        if (size <= FLASH_SECTOR_SIZE) {
+            ret = write_flash_padded(FLASH_PRIKEY_ADDR, data, size);
+        }
         break;
 
     default:
         break;
     }
+
+    return ret;
 }
 
-void erase_storage(teDATASTORAGE stype) {
+/**
+    @brief Erase the storage
+    @return FLASH_RET_OK: Erased / FLASH_RET_ERR: Failed, or nothing was erased (MAC, boot area)
+*/
+int erase_storage(teDATASTORAGE stype) {
     uint16_t i;
     uint32_t address, working_address;
     uint32_t sectors = 0;
+    int ret = FLASH_RET_ERR;
 
     switch (stype) {
     case STORAGE_MAC:
@@ -64,7 +77,7 @@ void erase_storage(teDATASTORAGE stype) {
         break;
 
     case STORAGE_CONFIG:
-        erase_flash_sector(FLASH_DEV_INFO_ADDR);
+        ret = erase_flash_sector(FLASH_DEV_INFO_ADDR);
         break;
 
     case STORAGE_APPBOOT:
@@ -80,10 +93,17 @@ void erase_storage(teDATASTORAGE stype) {
         break;
 
     case STORAGE_ROOTCA:
-        erase_flash_sector(FLASH_ROOTCA_ADDR);
+        ret = erase_flash_sector(FLASH_ROOTCA_ADDR);
         break;
+
     case STORAGE_CLICA:
-        erase_flash_sector(FLASH_CLICA_ADDR);
+        ret = erase_flash_sector(FLASH_CLICA_ADDR);
+        break;
+
+    case STORAGE_PKEY:
+        ret = erase_flash_sector(FLASH_PRIKEY_ADDR);
+        break;
+
     default:
         break;
     }
@@ -97,8 +117,11 @@ void erase_storage(teDATASTORAGE stype) {
         working_address = address;
         sectors = FLASH_APP_BANK_SIZE / FLASH_SECTOR_SIZE;
 
+        ret = FLASH_RET_OK;
         for (i = 0; i < sectors; i++) {
-            erase_flash_sector(working_address);
+            if (erase_flash_sector(working_address) != FLASH_RET_OK) {
+                ret = FLASH_RET_ERR;
+            }
             working_address += FLASH_SECTOR_SIZE;
         }
         working_address += (sectors * FLASH_SECTOR_SIZE);
@@ -107,4 +130,5 @@ void erase_storage(teDATASTORAGE stype) {
 #ifdef __USE_WATCHDOG__
     device_wdt_reset();
 #endif
+    return ret;
 }

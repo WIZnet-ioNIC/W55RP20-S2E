@@ -40,6 +40,8 @@ typedef struct __mqtt_config {
     uint8_t subscribe_count;
     uint8_t mqtt_ip[4];
     uint8_t ssl_flag;
+    volatile uint8_t connected;     /* The MQTT session is established, changed only with the session lock */
+    volatile uint8_t failed;        /* Fatal error, the session must be closed */
 } mqtt_config_t;
 
 /**
@@ -55,6 +57,8 @@ int8_t mqtt_transport_init(uint8_t sock, mqtt_config_t *mqtt_config, uint8_t cle
 int mqtt_transport_subscribe(mqtt_config_t *mqtt_config, uint8_t qos, char *subscribe_topic);
 int8_t mqtt_transport_connect(mqtt_config_t *mqtt_config, uint32_t mqtt_conn_timeout);
 int mqtt_transport_close(uint8_t sock, mqtt_config_t *mqtt_config);
+void mqtt_transport_stop(mqtt_config_t *mqtt_config);
+int mqtt_transport_is_failed(const mqtt_config_t *mqtt_config);
 int mqtt_transport_publish(mqtt_config_t *mqtt_config, uint8_t *pub_topic, uint8_t *pub_data, uint32_t pub_data_len, uint8_t qos);
 int32_t mqtt_write(NetworkContext_t *pNetworkContext, const void *pBuffer, size_t bytesToSend);
 int32_t mqtt_read(NetworkContext_t *pNetworkContext, void *pBuffer, size_t bytesToRecv);

@@ -5,6 +5,8 @@
 
 void mbTCPtoRTU(uint8_t sock);
 void mbRTURetransmit(void);
+void mbRTURetryCancel(void);
+void mbRTUTxLockInit(void);
 int mbRTUtoTCP(uint8_t sock);
 int mbASCIItoTCP(uint8_t sock);
 void mbTCPtoASCII(uint8_t sock);

@@ -19,6 +19,8 @@
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 #define SOCK_TERMINATION_DELAY 10 //ms
+#define SOCK_TERMINATION_REBOOT 2           // The parameter 'mutex' of process_socket_termination(), used only before the reboot
+#define SOCK_TERMINATION_REBOOT_WAIT 3000   //ms
 
 #define DEFAULT_MODESWITCH_INTER_GAP        500 // 500ms (0.5sec)
 
@@ -29,6 +31,19 @@
 #endif
 
 #define MAX_CONNECTION_AUTH_TIME            5000 // 5000ms (5sec)
+#define SEG_CLOSE_WAIT_TIMEOUT_MS           10000 // Waiting time to transfer the received data after the peer closed the connection
+#define SEG_TLS_INIT_RETRY_MIN_MS           1000  // The TLS initialization failed: retried after the reconnection interval, at least this time
+
+// T-0704, Q-03, T-0706: The data socket is never waited for with seg_critical_sem held
+#define SEG_SERVER_SOCK_FLAG                SF_IO_NONBLOCK // TCP server data socket: non-blocking, the delayed ACK is not changed (no SF_TCP_NODELAY)
+#define SEG_DISCON_TIMEOUT_MS               3000  // Graceful close: waiting time for the peer to finish the connection, then the socket is closed
+#define SEG_SEND_STALL_TIMEOUT_MS           5000  // TCP server: no progress of the sending for this time, the session is closed
+#define SEG_SPI_SEND_WAIT_MS                100   // SPI: The data written by the master is answered (ACK / NACK) within this time
+#define SEG_U2E_RETRY_MS                    2     // The busy sending is retried after this time, without the lock
+#define SEG_RX_LOCK_WAIT_MS                 50    // seg_rx_lock: the readers hold it for one read only
+#define SEG_TERM_LOCK_WAIT_MS               1000  // process_socket_termination(TRUE): waiting time for seg_critical_sem
+#define SEG_CONNECT_MARGIN_MS               500   // TCP client / mixed: the connection is given up this time after the timeout of the chip
+#define SEG_SOCK_DEFERRED                   (-100) // The socket is not opened in this pass, a reader holds seg_rx_lock
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -46,6 +61,8 @@ extern uint8_t opmode;
 extern uint8_t flag_process_dhcp_success;
 extern uint8_t flag_process_dns_success;
 extern char * str_working[];
+extern int u2e_size;
+extern int e2u_size;
 
 typedef enum {SEG_UART_RX, SEG_UART_TX, SEG_ETHER_RX, SEG_ETHER_TX, SEG_ALL} teDATADIR;
 typedef enum {
@@ -102,9 +119,12 @@ void init_trigger_modeswitch(uint8_t mode);
 void set_device_status(teDEVSTATUS status);
 
 uint8_t get_device_status(void);
+uint8_t seg_peer_authorized(void);
 uint8_t get_serial_communation_protocol(void);
 
 uint8_t process_socket_termination(uint8_t sock, uint32_t timeout, uint8_t mutex);
+void request_socket_termination(void);
+void request_working_mode(uint8_t working_mode);
 
 // Send Keep-alive packet manually (once)
 void send_keepalive_packet_manual(uint8_t sock);
@@ -128,6 +148,7 @@ int wizchip_mqtt_publish(mqtt_config_t *mqtt_config, uint8_t *pub_topic, uint8_t
 void seg_task(void *argument);
 void seg_u2e_task(void *argument);
 void seg_recv_task(void *argument);
+void seg_timers_init(void);
 void timers_stop(void);
 void keepalive_timer_callback(TimerHandle_t xTimer);
 void inactivity_timer_callback(TimerHandle_t xTimer);
@@ -136,6 +157,17 @@ void seg_timer_task(void *argument);
 
 void ether_to_spi(uint8_t sock);
 void seg_spi_data_transfer_task(void);
+void seg_e2u_consumed(void);
+uint8_t seg_e2u_spi_expired(void);
+void seg_spi_write_released(void);
+void seg_spi_e2u_retrigger(void);
+
+// seg_rx_lock: Leaf lock of the reads of the data socket against its close / open.
+// Lock order: SEGCP lock -> seg_critical_sem -> session lock -> seg_rx_lock. Never held across the serial output or a delay.
+void seg_rx_lock_init(void);
+uint8_t seg_rx_lock(uint32_t wait_ms);
+void seg_rx_unlock(void);
+uint32_t seg_get_session(void);
 
 void seg_mqtt_yield_task(void *argument);
 

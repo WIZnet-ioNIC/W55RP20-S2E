@@ -20,18 +20,18 @@
 #define FLASH_APP_BANK_SIZE       0x80000  //512KB
 
 #define FLASH_START_ADDR_BANK0_OFFSET    FLASH_BOOTLOADER_SIZE
-#define FLASH_START_ADDR_BANK1_OFFSET    FLASH_START_ADDR_BANK0_OFFSET + FLASH_APP_BANK_SIZE
+#define FLASH_START_ADDR_BANK1_OFFSET    (FLASH_START_ADDR_BANK0_OFFSET + FLASH_APP_BANK_SIZE)
 
-#define FLASH_START_ADDR_BANK0    XIP_BASE + FLASH_BOOTLOADER_SIZE
-#define FLASH_START_ADDR_BANK1    FLASH_START_ADDR_BANK0 + FLASH_APP_BANK_SIZE
+#define FLASH_START_ADDR_BANK0    (XIP_BASE + FLASH_BOOTLOADER_SIZE)
+#define FLASH_START_ADDR_BANK1    (FLASH_START_ADDR_BANK0 + FLASH_APP_BANK_SIZE)
 
 #define FLASH_END_ADDR (XIP_BASE + FLASH_SIZE - 1)
 
-#define FLASH_DEV_INFO_ADDR FLASH_START_ADDR_BANK1_OFFSET + FLASH_APP_BANK_SIZE
-#define FLASH_ROOTCA_ADDR   FLASH_DEV_INFO_ADDR + 0x1000
-#define FLASH_CLICA_ADDR    FLASH_ROOTCA_ADDR + 0x1000
-#define FLASH_PRIKEY_ADDR   FLASH_CLICA_ADDR + 0x1000
-#define FLASH_MAC_ADDR      FLASH_PRIKEY_ADDR + 0x1000
+#define FLASH_DEV_INFO_ADDR (FLASH_START_ADDR_BANK1_OFFSET + FLASH_APP_BANK_SIZE)
+#define FLASH_ROOTCA_ADDR   (FLASH_DEV_INFO_ADDR + 0x1000)
+#define FLASH_CLICA_ADDR    (FLASH_ROOTCA_ADDR + 0x1000)
+#define FLASH_PRIKEY_ADDR   (FLASH_CLICA_ADDR + 0x1000)
+#define FLASH_MAC_ADDR      (FLASH_PRIKEY_ADDR + 0x1000)
 
 #define DEVICE_APP_SIZE         FLASH_APP_BANK_SIZE
 
@@ -51,9 +51,10 @@
 #define DEVICE_FWUP_RET_PROGRESS  0x20
 #define DEVICE_FWUP_RET_NONE      0x00
 
-#define DEVICE_WDT_TIMEOUT    30000 // 30 secs
+#define DEVICE_WDT_TIMEOUT    30000 // 30 secs requested, but the SDK limits the load value to 0xFFFFFF (2 counts per us on RP2040): about 8.39 secs is applied
 
-void device_set_factory_default(void);
+int device_set_factory_default(void);
+void device_process_factory_reset_request(void);
 void device_socket_termination(void);
 void device_reboot(void);
 void device_raw_reboot(void);
@@ -65,6 +66,12 @@ void jump_to_app(uint32_t app_addr);
 int8_t process_dhcp(void);
 
 int device_bank_check(uint8_t bank_num);
+int device_fwup_image_check(void);
+int set_fwup_request(uint32_t size, const uint8_t * peer_ip);
+int device_fwup_begin(void);
+int device_fwup_write_sector(uint32_t addr, uint8_t * data);
+int device_fwup_finish(uint32_t size);
+void device_fwup_end(void);
 int device_bank_copy(void);
 
 void display_Dev_Info_header(void);

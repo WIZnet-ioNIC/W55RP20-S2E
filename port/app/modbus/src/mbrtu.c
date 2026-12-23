@@ -21,6 +21,11 @@ void eMBRTUInit(uint32_t ulBaudRate) {
     uint32_t usTimerT35_50us;
     uint32_t t35_time_us;
 
+    /* The stored value may be out of the table, use the same default value as the UART. */
+    if (ulBaudRate >= BAUD_TABLE_SIZE) {
+        ulBaudRate = baud_115200;
+    }
+
     /* Modbus RTU uses 8 databits. */
 
     /*  If baud rate > 19200, use fixed timer value: t35 = 1750us.
@@ -64,7 +69,9 @@ static bool mbRTUPackage(uint8_t * pucRcvAddress, uint8_t ** pucFrame, uint16_t 
         and the decision if a frame is used is done there.
     */
 
-    if (usMBCRC16(ucRTUBuf, usRcvBufferPos) != 0) {
+    /*  A frame shorter than address, function code and CRC is not a response, also when its CRC is right (FF FF, the
+        noise of a line at the power-up): The PDU would be empty or its length underflow. Invalid like a wrong CRC. */
+    if ((usRcvBufferPos < MB_SER_PDU_SIZE_MIN) || (usMBCRC16(ucRTUBuf, usRcvBufferPos) != 0)) {
         return FALSE;
     }
 

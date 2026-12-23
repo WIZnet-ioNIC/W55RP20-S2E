@@ -187,6 +187,19 @@ void set_DevConfig_to_factory_value(void) {
     dev_config.devConfigVer = DEV_CONFIG_VER;//DEV_CONFIG_VER;
 }
 
+#define TERMINATE_STRING(field)     ((field)[sizeof(field) - 1] = 0)
+
+// The strings may not be terminated in the stored data, the other fields are not changed because they are saved by the boot mode
+static void devconfig_terminate_strings(DevConfig * config) {
+    TERMINATE_STRING(config->device_common.device_name);
+    TERMINATE_STRING(config->config_common.pw_search);
+    TERMINATE_STRING(config->network_connection.dns_domain_name);
+    TERMINATE_STRING(config->tcp_option.pw_connect);
+    TERMINATE_STRING(config->device_option.pw_setting);
+    TERMINATE_STRING(config->device_option.device_alias);
+    TERMINATE_STRING(config->device_option.device_group);
+}
+
 void load_boot_DevConfig_from_storage(void) {
     read_storage(STORAGE_CONFIG, &dev_config, sizeof(DevConfig));
     read_storage(STORAGE_MAC, dev_config.network_common.mac, 6);
@@ -205,6 +218,8 @@ void load_boot_DevConfig_from_storage(void) {
         //read_storage(STORAGE_CONFIG, &dev_config, sizeof(DevConfig));
         //device_raw_reboot();
     }
+
+    devconfig_terminate_strings(&dev_config);
 
     if ((dev_config.serial_option.flow_control == flow_rtsonly) || (dev_config.serial_option.flow_control == flow_reverserts)) { // Edit for supporting RTS only in 17/3/28 , recommend adapting to WIZ750SR
         dev_config.serial_option.uart_interface = UART_IF_RS422;    //temporarily set RS422, Actual setting is done in DATA0_UART_Configuration.
@@ -227,7 +242,11 @@ void load_boot_DevConfig_from_storage(void) {
 }
 
 
-void save_DevConfig_to_storage(void) {
+/**
+    @brief Save the configuration data, it is read again and compared (__USE_SAFE_SAVE__)
+    @return FLASH_RET_OK: Saved / FLASH_RET_ERR: Failed
+*/
+int save_DevConfig_to_storage(void) {
     //erase_storage(STORAGE_CONFIG);
 #ifndef __USE_SAFE_SAVE__
     write_storage(STORAGE_CONFIG, 0, (uint8_t *)&dev_config, sizeof(DevConfig));
@@ -252,6 +271,7 @@ void save_DevConfig_to_storage(void) {
         break;
     }
 } while (update_success != SEGCP_ENABLE);
+return (update_success == SEGCP_ENABLE) ? FLASH_RET_OK : FLASH_RET_ERR;
 }
 
 void get_DevConfig_value(void *dest, const void *src, uint16_t size) {

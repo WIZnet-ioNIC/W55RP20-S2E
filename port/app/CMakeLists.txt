@@ -83,10 +83,15 @@ add_library(APP_MBEDTLS_FILES STATIC)
 target_sources(APP_MBEDTLS_FILES PUBLIC
         ${APP_PORT_DIR}/mbedtls/src/SSLInterface.c
         ${APP_PORT_DIR}/mbedtls/src/SSL_Random.c
+        ${APP_PORT_DIR}/mbedtls/src/SSL_Heap.c
         )
 
+# The Mbed TLS include directories (include, tf-psa-crypto/include,
+# tf-psa-crypto/drivers/builtin/include) come with the library targets.
+# SSL_Random.c and SSL_Heap.c are PUBLIC sources: mbedtls_platform_get_entropy() and the allocator
+# (wiz_tls_calloc / wiz_tls_free) are referenced from the Mbed TLS libraries and are resolved from the object
+# files of the image.
 target_include_directories(APP_MBEDTLS_FILES PUBLIC
-        ${MBEDTLS_DIR}/include
         ${APP_PORT_DIR}/mbedtls/inc
         ${APP_PORT_DIR}
         )
@@ -95,9 +100,9 @@ target_link_libraries(APP_MBEDTLS_FILES PUBLIC
         APP_MCU_FILES
         APP_IOLIBRARY_FILES
         APP_CONFIG_FILES
-        mbedcrypto
-        mbedx509
         mbedtls
+        mbedx509
+        tfpsacrypto
         )
 
 add_library(APP_BOARD_FILES STATIC)
@@ -191,6 +196,7 @@ target_sources(APP_PLATFORM_FILES PUBLIC
         ${APP_PORT_DIR}/platform_handler/src/dhcp_cb.c
         ${APP_PORT_DIR}/platform_handler/src/deviceHandler.c
         ${APP_PORT_DIR}/platform_handler/src/dnsHandler.c
+        ${APP_PORT_DIR}/platform_handler/src/dnsMessage.c
         ${APP_PORT_DIR}/platform_handler/src/flashHandler.c
         ${APP_PORT_DIR}/platform_handler/src/gpioHandler.c
         ${APP_PORT_DIR}/platform_handler/src/httpHandler.c
@@ -258,3 +264,20 @@ target_link_libraries(APP_AWS_SDK_PORT_FILES PUBLIC
         APP_MBEDTLS_FILES
         AWS_SDK_FILES
         )
+
+# D-16 (A), F-05: test-only security diagnostics, ENABLE_SECURITY_DIAGNOSTICS in
+# the top-level CMakeLists.txt. With the option OFF nothing is added here and
+# diagnostics/inc/securityDiag.h turns every hook into an empty macro.
+if(ENABLE_SECURITY_DIAGNOSTICS)
+    # Every App library and both App images link APP_MCU_FILES, so all of them,
+    # and the FreeRTOS sources built inside them, see the same FreeRTOSConfig.h
+    target_compile_definitions(APP_MCU_FILES PUBLIC
+            W55_SECURITY_DIAGNOSTICS=1
+            W55_DIAG_REPORT_PERIOD_MS=${SECURITY_DIAGNOSTICS_PERIOD_MS}
+            )
+
+    # PRIVATE: compiled once, App and App_linker take it from the library
+    target_sources(APP_PLATFORM_FILES PRIVATE
+            ${APP_PORT_DIR}/diagnostics/src/securityDiag.c
+            )
+endif()

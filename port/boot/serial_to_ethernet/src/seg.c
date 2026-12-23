@@ -12,6 +12,7 @@
 #include "uartHandler.h"
 #include "gpioHandler.h"
 #include "ConfigData.h"
+#include "util.h"
 
 
 /* Private define ------------------------------------------------------------*/
@@ -77,7 +78,7 @@ uint16_t peerport = 0;
 // XON/XOFF (Software flow control) flag, Serial data can be transmitted to peer when XON enabled.
 uint8_t isXON = SEG_ENABLE;
 
-char * str_working[] = {"TCP_CLIENT_MODE", "TCP_SERVER_MODE", "TCP_MIXED_MODE", "UDP_MODE", "SSL_TCP_CLIENT_MODE", "MQTT_CLIENT_MODE", "MQTTS_CLIENT_MODE", "SSL_TCP_SERVER_MODE"};
+char * str_working[] = {"TCP_CLIENT_MODE", "TCP_SERVER_MODE", "TCP_MIXED_MODE", "UDP_MODE", "SSL_TCP_CLIENT_MODE", "MQTT_CLIENT_MODE", "MQTTS_CLIENT_MODE"};
 
 uint8_t flag_process_dhcp_success = OFF;
 uint8_t flag_process_dns_success = OFF;
@@ -1202,13 +1203,13 @@ uint8_t check_connect_pw_auth(uint8_t * buf, uint16_t len) {
     }
 
     memcpy(pwbuf, buf, len);
-    if ((len == strlen(tcp_option->pw_connect)) && (memcmp(tcp_option->pw_connect, pwbuf, len) == 0)) {
+    // The same result as (len == strnlen(pw_connect)) && !memcmp(pw_connect, pwbuf, len), in a constant time
+    if (secure_pw_equal(pwbuf, len, tcp_option->pw_connect, sizeof(tcp_option->pw_connect))) {
         ret = SEG_ENABLE; // Connection password auth success
     }
+    secure_zero(pwbuf, sizeof(pwbuf));  // The copy of the password must not remain on the stack
 
 #ifdef _SEG_DEBUG_
-    printf(" > Connection password: %s, len: %d\r\n", tcp_option->pw_connect, strlen(tcp_option->pw_connect));
-    printf(" > Entered password: %s, len: %d\r\n", pwbuf, len);
     printf(" >> Auth %s\r\n", ret ? "success" : "failed");
 #endif
 

@@ -10,9 +10,11 @@
     ----------------------------------------------------------------------------------------------------
 */
 #include <stdint.h>
+#include <string.h>
 #include "dhcp.h"
 #include "ConfigData.h"
 #include "wizchip_conf.h"
+#include "WIZ5XXSR-RP_Debug.h"
 
 void w5x00_dhcp_assign(void) {
     DevConfig *value = get_DevConfig_pointer();
@@ -41,8 +43,20 @@ void w5x00_dhcp_assign(void) {
 
 }
 
+/*  Registered instead of the library default, which resets the W5500 (MR_RST): The reset loses the TCP timeout (RTR, RCR),
+    the interrupt masks and the open sockets, nothing applies them again. DHCP_run() has sent DECLINE and starts again with
+    DISCOVER. Of the reset only the part the next conflict check needs is done: SIPR, GAR and SUBR are cleared, so the ARP
+    probe of check_DHCP_leasedIP() asks for the offered address directly. After a renewal that fell back to DISCOVER they
+    still hold the old lease, an offered address in another subnet would be probed through the old gateway and declined
+    again and again. The MAC address is kept. */
 void w5x00_dhcp_conflict(void) {
-    // TODO
-    ;
+    wiz_NetInfo net_info;
+
+    ctlnetwork(CN_GET_NETINFO, (void *)&net_info);
+    memset(net_info.ip, 0x00, sizeof(net_info.ip));
+    memset(net_info.gw, 0x00, sizeof(net_info.gw));
+    memset(net_info.sn, 0x00, sizeof(net_info.sn));
+    ctlnetwork(CN_SET_NETINFO, (void *)&net_info);
+    PRT_DHCP(" - DHCP IP conflict, the address was declined\r\n");
 }
 

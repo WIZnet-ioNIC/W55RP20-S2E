@@ -37,9 +37,12 @@
 #include "netHandler.h"
 #include "socket.h"
 #include "mbrtu.h"
+#include "mb.h"
 
 #include "w5x00_gpio_irq.h"
 #include "w5x00_spi.h"
+
+#include "diagnostics/inc/securityDiag.h"   // Test-only, every hook is empty unless ENABLE_SECURITY_DIAGNOSTICS
 
 /**
     ----------------------------------------------------------------------------------------------------
@@ -57,7 +60,9 @@
 #define SEGCP_TCP_TASK_STACK_SIZE 1024
 #define SEGCP_TCP_TASK_PRIORITY 51
 
-#define SEGCP_SERIAL_TASK_STACK_SIZE 512
+// Words. Mbed TLS 4.x: larger TLS record frames (CBC-SHA384) and the global CTR_DRBG reseed (about 1.5 KB)
+// can run here (check_ca / check_pkey, TLS close by the AT switch). To be confirmed by the diagnostics watermarks
+#define SEGCP_SERIAL_TASK_STACK_SIZE 1024
 #define SEGCP_SERIAL_TASK_PRIORITY 50
 
 #define SEG_TASK_STACK_SIZE (1024 * 8)
@@ -81,11 +86,31 @@
 #define ETH_INTERRUPT_TASK_STACK_SIZE 512
 #define ETH_INTERRUPT_TASK_PRIORITY 60
 
-#define START_TASK_STACK_SIZE 512
+// Words. Mbed TLS 4.x: the first psa_crypto_init() (CTR_DRBG seed, AES tables) needs about 2.1 KB of stack
+#define START_TASK_STACK_SIZE 768
 #define START_TASK_PRIORITY 65
 
-#define SEG_MQTT_YIELD_STACK_SIZE 512
+#define FACTORY_RESET_POLL_MS 100
+
+// Words. Mbed TLS 4.x: larger TLS record frames (CBC-SHA384) and the global CTR_DRBG reseed (about 1.5 KB)
+// can run here (MQTT_ProcessLoop() reads, PINGREQ / PUBACK writes). To be confirmed by the diagnostics watermarks
+#define SEG_MQTT_YIELD_STACK_SIZE 1024
 #define SEG_MQTT_YIELD_PRIORITY 10
+
+/*  Q-10 B (T-0803): Every priority must be below configMAX_PRIORITIES. A larger value is clamped to
+    configMAX_PRIORITIES - 1 without any message (configASSERT is empty in Release), so the order would be lost. */
+#if (START_TASK_PRIORITY >= configMAX_PRIORITIES) || (SEG_SPI_TRANSFER_PRIORITY >= configMAX_PRIORITIES) || \
+    (ETH_INTERRUPT_TASK_PRIORITY >= configMAX_PRIORITIES) || (SEGCP_UDP_TASK_PRIORITY >= configMAX_PRIORITIES) || \
+    (SEGCP_TCP_TASK_PRIORITY >= configMAX_PRIORITIES) || (SEGCP_SERIAL_TASK_PRIORITY >= configMAX_PRIORITIES) || \
+    (SEG_TIMER_TASK_PRIORITY >= configMAX_PRIORITIES) || (SEG_U2E_TASK_PRIORITY >= configMAX_PRIORITIES) || \
+    (SEG_RECV_TASK_PRIORITY >= configMAX_PRIORITIES) || (HTTP_WEBSERVER_TASK_PRIORITY >= configMAX_PRIORITIES) || \
+    (SEG_TASK_PRIORITY >= configMAX_PRIORITIES) || (SEG_MQTT_YIELD_PRIORITY >= configMAX_PRIORITIES) || \
+    (NET_TASK_PRIORITY >= configMAX_PRIORITIES)
+#error "A task priority is not below configMAX_PRIORITIES (FreeRTOSConfig.h)"
+#endif
+
+/* Watchdog period: the longest the RP2040 allows (load 0xFFFFFF at 2 counts per us), unchanged */
+#define WDT_APP_PERIOD_MS 8388
 
 /**
     ----------------------------------------------------------------------------------------------------
@@ -128,6 +153,8 @@ static void RP2040_W5X00_Init(void);
 static void set_W5X00_NetTimeout(void);
 void start_task(void *argument);
 void eth_interrupt_task(void *argument);
+void wiz_session_lock_init(void);   // SSLInterface.c
+int wiz_crypto_init(void);          // SSLInterface.c: psa_crypto_init() with the session lock
 
 /**
     ----------------------------------------------------------------------------------------------------
@@ -135,6 +162,11 @@ void eth_interrupt_task(void *argument);
     ----------------------------------------------------------------------------------------------------
 */
 int main() {
+#ifdef __USE_WATCHDOG__
+    // D-14b (A), SA-36: the watchdog guards the whole initialisation (W5500 check, DevConfig load, MAC input):
+    // a start-up that hangs resets the device. The clock set-up before main() disables its own guard watchdog.
+    watchdog_enable(WDT_APP_PERIOD_MS, 0);
+#endif
     xTaskCreate(start_task, "Start_Task", START_TASK_STACK_SIZE, NULL, START_TASK_PRIORITY, NULL);
     vTaskStartScheduler();
 
@@ -193,15 +225,40 @@ void start_task(void *argument) {
     DevConfig *dev_config = get_DevConfig_pointer();
     uint8_t serial_mode;
 
+    diag_mark("start_task");
     RP2040_Init();
     RP2040_W5X00_Init();
+    diag_mark("w5500_init");
 
     load_DevConfig_from_storage();
+    diag_init();    // After the DevConfig: starts the debug UART if needed, prints the reset cause
+    diag_mark("devconfig_load");
     RP2040_Board_Init();
     DATA0_UART_Configuration();
     check_mac_address();
+    diag_mark("mac_check");
 
     init_uart_spi_if_sel_pin();
+    // The interrupts enabled below (SPI slave or UART RX, the 1 ms timer, W5500 INTn) give these semaphores:
+    // they exist before the first interrupt
+    net_segcp_udp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    net_segcp_tcp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    net_http_webserver_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    net_seg_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    net_seg_u2e_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    eth_interrupt_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    segcp_udp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    segcp_tcp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    segcp_uart_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    seg_e2u_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    seg_u2e_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    if (get_uart_spi_if()) {
+        seg_spi_pending_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    }
+    seg_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    seg_timer_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    seg_critical_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)1);
+
     if (get_uart_spi_if()) {
         PRT_INFO(" > Serial SPI Mode\r\n");
         DATA0_UART_Deinit();
@@ -230,6 +287,7 @@ void start_task(void *argument) {
     if (serial_mode == SEG_SERIAL_MODBUS_RTU) {
         PRT_INFO(" > Modbus Mode\r\n");
         eMBRTUInit(dev_config->serial_option.baud_rate);
+        mbRTUTxLockInit();      // Before the tasks: the request and its retransmission are sent by two tasks
     }
 
     switch (dev_config->network_connection.working_mode) {
@@ -237,7 +295,6 @@ void start_task(void *argument) {
     case TCP_SERVER_MODE:
     case TCP_MIXED_MODE:
     case SSL_TCP_CLIENT_MODE:
-    case SSL_TCP_SERVER_MODE:
     case UDP_MODE:
         wizchip_gpio_interrupt_initialize(SEG_DATA0_SOCK, SIK_RECEIVED);
         break;
@@ -250,23 +307,17 @@ void start_task(void *argument) {
     GPIO_Configuration_IRQ(WIZCHIP_PIN_IRQ, IO_IRQ_FALL);
     GPIO_Configuration_Callback();
 
-    net_segcp_udp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    net_segcp_tcp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    net_http_webserver_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    net_seg_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    net_seg_u2e_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    eth_interrupt_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    segcp_udp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    segcp_tcp_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    segcp_uart_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    seg_e2u_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    seg_u2e_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    if (get_uart_spi_if()) {
-        seg_spi_pending_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
+    // The locks and the timers used by several tasks have to be created before the tasks
+    wiz_session_lock_init();
+    seg_rx_lock_init();
+    // PSA crypto (RNG, key store) of Mbed TLS 4.x: once, before the tasks which parse certificates or use TLS.
+    // Not fatal: tls_context_init(), check_ca() and check_pkey() retry it
+    if (wiz_crypto_init() != 0) {
+        PRT_ERR(" > PSA crypto init failed\r\n");
     }
-    seg_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    seg_timer_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)0);
-    seg_critical_sem = xSemaphoreCreateCounting((unsigned portBASE_TYPE)0x7fffffff, (unsigned portBASE_TYPE)1);
+    segcp_lock_init();
+    seg_timers_init();
+    reset_timer = xTimerCreate("reset_timer", pdMS_TO_TICKS(5000), pdFALSE, 0, reset_timer_callback);
 
     //TaskHandle_t task_handle;
 
@@ -295,16 +346,18 @@ void start_task(void *argument) {
     if (dev_config->config_common.pw_search[0] == 0) {
         xTaskCreate(http_webserver_task, "http_webserver_task", HTTP_WEBSERVER_TASK_STACK_SIZE, NULL, HTTP_WEBSERVER_TASK_PRIORITY, NULL);
     }
+    diag_task_create();
+    diag_mark("tasks_created");
 
-#if defined(MBEDTLS_PLATFORM_C) && defined(MBEDTLS_PLATFORM_MEMORY)
-    mbedtls_platform_set_calloc_free(pvPortCalloc, vPortFree);
-#endif
-    reset_timer = xTimerCreate("reset_timer", pdMS_TO_TICKS(5000), pdFALSE, 0, reset_timer_callback);
-#ifdef __USE_WATCHDOG__
-    watchdog_enable(8388, 0);
-#endif
+    diag_mark("start_task_end");
     while (1) {
-        vTaskDelay(1000000000);
+        // The factory reset by the button is requested in the timer IRQ and processed here
+        if (get_factory_reset_request()) {
+            segcp_lock(pdMS_TO_TICKS(SEGCP_LOCK_TIMEOUT_MS));   // The factory reset is not given up when it can't be locked
+            device_set_factory_default();
+            device_raw_reboot();
+        }
+        vTaskDelay(pdMS_TO_TICKS(FACTORY_RESET_POLL_MS));
     }
 
 }

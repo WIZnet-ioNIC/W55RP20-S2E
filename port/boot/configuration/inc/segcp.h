@@ -1,6 +1,7 @@
 #ifndef __SEGCP_H
 #define __SEGCP_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 //#define _SEGCP_DEBUG_
@@ -24,6 +25,12 @@
 #define SEGCP_PARAM_MAX				256
 #define SEGCP_DELIMETER				"\r\n"
 
+#define SEGCP_MA_LEN				10	// "MA" + MAC address (6-bytes) + CR LF
+#define SEGCP_PW_LEN_MIN			4	// "PW" + CR LF
+#define SEGCP_PW_MAX				9	// sizeof(config_common.pw_search) - 1
+#define SEGCP_REP_TOKEN_MIN			(SEGCP_CMD_MAX + 2 + 2)	// Command + 1-byte value + CR LF + NULL
+#define SEGCP_REP_ERR_SIZE			24	// Reserved for the error string, e.g., "ERNOPRIVILEGE:XX\r\n"
+
 // Command [K1] : Hidden command, This command erase the configuration data in flash / or EEPROM
 #if (DEVICE_UART_CNT > 1)
 typedef enum {SEGCP_MC, SEGCP_VR, SEGCP_MN, SEGCP_IM, SEGCP_OP, SEGCP_DD, SEGCP_CP, SEGCP_PO, SEGCP_DG, SEGCP_KA,
@@ -38,7 +45,7 @@ typedef enum {SEGCP_MC, SEGCP_VR, SEGCP_MN, SEGCP_IM, SEGCP_OP, SEGCP_DD, SEGCP_
               SEGCP_E1, SEGCP_NT, SEGCP_NS, SEGCP_ND, SEGCP_CR, SEGCP_NR, SEGCP_AB, SEGCP_TR, SEGCP_BU, SEGCP_LF,
               SEGCP_AE, SEGCP_AP, SEGCP_MB, SEGCP_SE, SEGCP_CE, SEGCP_CT, SEGCP_N0, SEGCP_N1, SEGCP_N2, SEGCP_AL,
               SEGCP_GR, SEGCP_AM, SEGCP_QF, SEGCP_MM, SEGCP_CS, SEGCP_CM, SEGCP_C0, SEGCP_C1, SEGCP_C2, SEGCP_C3,
-              SEGCP_UNKNOWN = 255
+              SEGCP_PARAM_TOOLONG = 254, SEGCP_UNKNOWN = 255
              } teSEGCPCMDNUM;
 #else
 // Command [K1] : Hidden command, This command erase the configutation data in flash / or EEPROM
@@ -50,7 +57,7 @@ typedef enum {SEGCP_MC, SEGCP_VR, SEGCP_MN, SEGCP_IM, SEGCP_OP, SEGCP_CP, SEGCP_
               SEGCP_EC, SEGCP_GA, SEGCP_GB, SEGCP_GC, SEGCP_GD, SEGCP_CA, SEGCP_CB, SEGCP_CC, SEGCP_CD, SEGCP_SC,
               SEGCP_S0, SEGCP_S1, SEGCP_RX, SEGCP_UI, SEGCP_TR, SEGCP_QU, SEGCP_QP, SEGCP_QC, SEGCP_QK, SEGCP_PU,
               SEGCP_U0, SEGCP_U1, SEGCP_U2, SEGCP_QO, SEGCP_RC, SEGCP_CE, SEGCP_OC, SEGCP_LC, SEGCP_PK, SEGCP_UF,
-              SEGCP_FW, SEGCP_SO, SEGCP_UNKNOWN = 255
+              SEGCP_FW, SEGCP_SO, SEGCP_PARAM_TOOLONG = 254, SEGCP_UNKNOWN = 255
 
              } teSEGCPCMDNUM;
 
@@ -66,7 +73,7 @@ typedef enum {SEGCP_MC, SEGCP_VR, SEGCP_MN, SEGCP_IM, SEGCP_OP, SEGCP_DD, SEGCP_
               SEGCP_CC, SEGCP_CD, SEGCP_SC, SEGCP_S0, SEGCP_S1, SEGCP_RX, SEGCP_FS, SEGCP_FC, SEGCP_FP, SEGCP_FD,
               SEGCP_FH, SEGCP_UI, SEGCP_AB, SEGCP_TR, SEGCP_BU, SEGCP_LF, SEGCP_AE, SEGCP_AP, SEGCP_MB, SEGCP_SE,
               SEGCP_CE, SEGCP_CT, SEGCP_N0, SEGCP_N1, SEGCP_N2, SEGCP_AL, SEGCP_GR, SEGCP_AM, SEGCP_CS, SEGCP_CM,
-              SEGCP_C0, SEGCP_C1, SEGCP_C2, SEGCP_C3, SEGCP_UNKNOWN = 255
+              SEGCP_C0, SEGCP_C1, SEGCP_C2, SEGCP_C3, SEGCP_PARAM_TOOLONG = 254, SEGCP_UNKNOWN = 255
              } teSEGCPCMDNUM;
 #endif
 #endif
@@ -97,6 +104,9 @@ typedef enum {SEGCP_MC, SEGCP_VR, SEGCP_MN, SEGCP_IM, SEGCP_OP, SEGCP_DD, SEGCP_
 #define SEGCP_RET_FACTORY           0x0008
 
 #define SEGCP_RET_ERASE_EEPROM      0x1000
+
+// Index of the error string table
+#define SEGCP_ERR_INDEX(ret)        ((uint8_t)(((((ret) >> 8) & 0x0F) <= SEGCP_ER_NOPRIVILEGE) ? (((ret) >> 8) & 0x0F) : SEGCP_ER_INVALIDPARAM))
 
 #define SEGCP_NULL      ' '
 
@@ -151,8 +161,8 @@ void do_segcp(void);
 void segcp_ret_handler(uint16_t segcp_ret);
 void set_segcp_uart(uint8_t uartNum);
 uint8_t get_segcp_uart(void);
-uint8_t parse_SEGCP(uint8_t * pmsg, uint8_t * param);
-uint16_t proc_SEGCP(uint8_t * segcp_req, uint8_t * segcp_rep);
+uint8_t parse_SEGCP(uint8_t * pmsg, size_t msg_len, uint8_t * param, size_t param_size);
+uint16_t proc_SEGCP(uint8_t* segcp_req, size_t req_len, uint8_t* segcp_rep, size_t rep_size, const uint8_t* peer_ip);
 uint16_t proc_SEGCP_tcp(uint8_t * segcp_req, uint8_t * segcp_rep);
 uint16_t proc_SEGCP_udp(uint8_t * segcp_req, uint8_t * segcp_rep);
 uint16_t proc_SEGCP_uart(uint8_t * segcp_req, uint8_t * segcp_rep);
